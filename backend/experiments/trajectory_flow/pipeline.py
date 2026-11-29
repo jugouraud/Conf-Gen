@@ -1,4 +1,4 @@
-"""Train a new trajectory-space flow from the existing expert-trajectory dataset."""
+"""Train one frozen trajectory flow model on the completed safe dataset."""
 
 import argparse
 import json
@@ -25,81 +25,59 @@ def read_configuration(path: Path) -> tuple[FlowArchitecture, TrainingSettings, 
     if set(config) != {"model", "training", "evaluation"}:
         raise ValueError("Expected model, training and evaluation sections")
     for name, cls in (("model", FlowArchitecture), ("training", TrainingSettings)):
-        if set(config[name]) != {f.name for f in fields(cls)}:
+        allowed = {f.name for f in fields(cls)}
+        optional = (
+            {"rollout_focus_weight", "rollout_clearance_weight",
+             "rollout_steps", "rollout_batch_size"}
+            if name == "training" else {"track_baseline"}
+        )
+        if set(config[name]) - allowed or not (allowed - optional) <= set(config[name]):
             raise ValueError(f"Missing/unknown {name} settings")
     eval_config = config["evaluation"]
-    if set(eval_config) != {"solver", "steps"} or eval_config["solver"] not in {"euler", "heun"}:
+    if set(eval_config) != {"solver", "steps", "max_examples"} or eval_config["solver"] not in {"euler", "heun"}:
         raise ValueError("Invalid evaluation solver configuration")
     if type(eval_config["steps"]) is not int or not 1 <= eval_config["steps"] <= 10000:
         raise ValueError("Invalid evaluation steps")
+    if type(eval_config["max_examples"]) is not int or not 1 <= eval_config["max_examples"] <= 10000:
+        raise ValueError("Invalid evaluation sample cap")
     return FlowArchitecture(**config["model"]), TrainingSettings(**config["training"]), eval_config
 
 
 def run_trajectory_flow_pipeline(
-    dataset: Path, config: Path, output: Path, *,
-    initial_checkpoint: Path | None = None, initial_sha256: str | None = None,
-    replay_dataset: Path | None = None, replay_fraction: float = 0.0,
+    dataset: Path, config: Path, output: Path, *, resume_from: Path | None = None,
 ) -> dict:
-    """Compose public stage entry points; optionally replay prior fitting groups."""
-    if (type(replay_fraction) not in (int, float) or not np.isfinite(replay_fraction)
-            or not 0 <= replay_fraction < 0.5
-            or (replay_dataset is None) != (replay_fraction == 0)):
-        raise ValueError("Replay requires a separate dataset and fraction in (0, 0.5)")
+    """Fit the model from the fused train split, then evaluate held-out groups."""
     architecture, settings, evaluation = read_configuration(config)
     prepared = run_training_preparation(
         dataset, seed=settings.seed, validation_fraction=settings.validation_fraction,
-        require_matched_triplets=settings.require_matched_triplets,
     )
-    if replay_dataset is not None:
-        replay = run_training_preparation(
-            replay_dataset, seed=settings.seed,
-            validation_fraction=settings.validation_fraction,
-            require_matched_triplets=settings.require_matched_triplets,
-        )
-        if (replay.dataset_id == prepared.dataset_id
-                or replay.guidance != prepared.guidance
-                or (replay.horizon, replay.dt, replay.footprint_radius)
-                != (prepared.horizon, prepared.dt, prepared.footprint_radius)
-                or any(row.track != architecture.track for row in replay.fit)):
-            raise ValueError("Replay dataset has incompatible geometry, guidance or identity")
-        count = round(len(prepared.fit) * replay_fraction / (1 - replay_fraction))
-        if count < 1 or count > len(replay.fit):
-            raise ValueError("Insufficient independent replay fitting targets")
-        indices = np.random.default_rng(settings.seed + 17).choice(
-            len(replay.fit), size=count, replace=False,
-        )
-        selected = []
-        for index in indices:
-            row = replay.fit[int(index)]
-            group = f"{replay.dataset_id}:{row.group_id}"
-            selected.append(replace(row, group_id=group,
-                                    context=replace(row.context, episode=group)))
-        selected = tuple(selected)
-        replay_groups = tuple(sorted({row.group_id for row in selected}))
-        source_groups = tuple(sorted({replay.fit[int(i)].group_id for i in indices}))
-        prepared = replace(
-            prepared,
-            fit=prepared.fit + selected,
-            fit_groups=tuple(sorted((*prepared.fit_groups, *replay_groups))),
-            replay_provenance={
-                "dataset_id": replay.dataset_id,
-                "manifest_sha256": replay.manifest_sha256,
-                "fit_groups": source_groups,
-                "fit_targets": len(selected),
-                "requested_fraction": replay_fraction,
-            },
-        )
+    expected_guidance = {
+        "nominal": {"side": 0, "speed_scale": 1.0, "obstacle_index": 0},
+        "left": {"side": 1, "speed_scale": 1.0, "obstacle_index": 0},
+        "right": {"side": -1, "speed_scale": 1.0, "obstacle_index": 0},
+    }
+    if prepared.guidance != expected_guidance:
+        raise ValueError("Safe training requires nominal, left and right behavior guidance")
     with threadpool_limits(limits=settings.threads):
         trained = run_flow_training(
-            prepared, architecture, settings, output,
-            initial_checkpoint=initial_checkpoint, initial_sha256=initial_sha256,
+            prepared, architecture, settings, output, resume_from=resume_from,
         )
         model = trained.pop("model")
+        population = len(prepared.validation)
+        if population > evaluation["max_examples"]:
+            indices = np.random.default_rng(settings.seed + 1000).choice(
+                population, size=evaluation["max_examples"], replace=False,
+            )
+            sampled = tuple(prepared.validation[int(i)] for i in sorted(indices))
+            evaluation_data = replace(prepared, validation=sampled)
+        else:
+            evaluation_data = prepared
         report = run_flow_evaluation(
-            model, prepared, seed=settings.seed + 1000,
+            model, evaluation_data, seed=settings.seed + 1000,
             steps=evaluation["steps"], solver=evaluation["solver"],
             footprint_radius=prepared.footprint_radius,
         )
+        report["validation_population"] = population
     write_json(output / "evaluation.json", report)
     return {
         "checkpoint": str(output / "weights.pt"),
@@ -111,18 +89,16 @@ def run_trajectory_flow_pipeline(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dataset", type=Path, required=True)
+    parser.add_argument("--dataset", type=Path, default=Path(".cache/safe-training-200k"))
     parser.add_argument("--config", type=Path, default=Path(__file__).with_name("config.toml"))
-    parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--initial-checkpoint", type=Path)
-    parser.add_argument("--initial-sha256", type=str)
-    parser.add_argument("--replay-dataset", type=Path)
-    parser.add_argument("--replay-fraction", type=float, default=0.0)
+    parser.add_argument("--output", type=Path, default=Path(".cache/trained-safe-flow"))
+    parser.add_argument(
+        "--resume-from", type=Path,
+        help="Resume from this run's training-resume.pt checkpoint",
+    )
     args = parser.parse_args(argv)
     print(json.dumps(run_trajectory_flow_pipeline(
-        args.dataset, args.config, args.output,
-        initial_checkpoint=args.initial_checkpoint, initial_sha256=args.initial_sha256,
-        replay_dataset=args.replay_dataset, replay_fraction=args.replay_fraction,
+        args.dataset, args.config, args.output, resume_from=args.resume_from,
     ), indent=2))
     return 0
 

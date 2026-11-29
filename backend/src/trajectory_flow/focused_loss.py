@@ -23,11 +23,12 @@ class LossGeometry:
     radii: torch.Tensor  # (B, O), obstacle + vehicle footprint in metres
     present: torch.Tensor  # (B, O), bool
     focus: torch.Tensor  # (B, H+1), in [0, 1], expert-target proximity
+    basis: torch.Tensor  # (H+1, spline knots), shared across batches
 
     def take(self, indices: list[int]) -> "LossGeometry":
         return LossGeometry(*(getattr(self, name)[indices] for name in (
             "decoded_targets", "centers", "radii", "present", "focus"
-        )))
+        )), self.basis)
 
 
 def prepare_loss_geometry(
@@ -65,7 +66,100 @@ def prepare_loss_geometry(
                 ) - radii[i, :len(row.context.obstacles), None]
                 excess = (distance.amin(dim=0) - clearance_margin_m).clamp_min(0)
                 focus[i] = torch.exp(-0.5 * (excess / focus_sigma_m).square())
-    return LossGeometry(decoded, centers, radii, present, focus)
+    basis = torch.as_tensor(model.codec.basis.copy(), dtype=dtype, device=device)
+    return LossGeometry(decoded, centers, radii, present, focus, basis)
+
+
+def path_geometry_losses(
+    model: TrajectoryFlowModel,
+    x_final: torch.Tensor,
+    x1: torch.Tensor,
+    geometry: LossGeometry,
+    conditioned: torch.Tensor,
+    *,
+    clearance_margin_m: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Obstacle-local geometry on reconstructed, physically decoded XY paths.
+
+    Endpoint-anchored track baselines cancel for two latents of the same scene.
+    This makes only the spline coefficient differences differentiable.
+    """
+    zero = x_final.new_zeros(())
+    if geometry.centers.shape[1] == 0:
+        return zero, zero
+    delta = ((x_final[:, 4:] - x1[:, 4:]).reshape(-1, model.codec.knots, 2)
+             * model.target_scale)
+    path_delta = torch.einsum("hk,bkc->bhc", geometry.basis, delta)
+    estimated = geometry.decoded_targets + path_delta
+
+    weights = geometry.focus * conditioned[:, None]
+    focus = (weights * path_delta.square().sum(dim=-1)).sum() / weights.sum().clamp_min(1)
+
+    # Relative segment geometry, matching mpc.geometry.swept_clearances.
+    relative = estimated[:, None] - geometry.centers
+    start = relative[:, :, :-1]
+    step = relative[:, :, 1:] - start
+    fraction = (-torch.sum(start * step, dim=-1)
+                / torch.sum(step.square(), dim=-1).clamp_min(1e-12)).clamp(0, 1)
+    closest = start + fraction[..., None] * step
+    clearance = torch.linalg.vector_norm(closest, dim=-1) - geometry.radii[..., None]
+    violation = (clearance_margin_m - clearance).clamp_min(0).square()
+
+    # Avoid washing out a 2-5-interval collision over all ~96 physical steps.
+    # Include model-predicted near misses even outside the expert's detour.
+    near_expert = torch.maximum(
+        geometry.focus[:, None, :-1], geometry.focus[:, None, 1:]
+    ) > 0.25
+    near_prediction = clearance.detach() <= clearance_margin_m + 0.5
+    active = (geometry.present[:, :, None] & conditioned[:, None, None]
+              & (near_expert | near_prediction))
+    barrier = (violation * active).sum() / active.sum().clamp_min(1)
+    return focus, barrier
+
+
+def integrate_heun_latents(
+    model: TrajectoryFlowModel,
+    x0: torch.Tensor,
+    rows: tuple[FlowExample, ...],
+    *,
+    steps: int,
+) -> torch.Tensor:
+    """Differentiable batched Heun integration identical to nominal sampler."""
+    if not 1 <= steps <= 32 or len(rows) != len(x0):
+        raise ValueError("Invalid training rollout steps or batch")
+    contexts = [row.context for row in rows]
+    guidance = [row.guidance for row in rows]
+    x = x0
+    h = 1.0 / steps
+    for index in range(steps):
+        first = model.drift_batch(
+            x, x.new_full((len(rows), 1), index * h), contexts, guidance,
+        )
+        second = model.drift_batch(
+            x + h * first, x.new_full((len(rows), 1), (index + 1) * h),
+            contexts, guidance,
+        )
+        x = x + 0.5 * h * (first + second)
+    return x
+
+
+def rollout_losses(
+    model: TrajectoryFlowModel,
+    x0: torch.Tensor,
+    x1: torch.Tensor,
+    rows: tuple[FlowExample, ...],
+    geometry: LossGeometry,
+    *,
+    steps: int,
+    clearance_margin_m: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Obstacle-local XY error and clearance on the sampled reference."""
+    final = integrate_heun_latents(model, x0, rows, steps=steps)
+    return path_geometry_losses(
+        model, final, x1, geometry,
+        torch.ones(len(rows), dtype=torch.bool, device=x0.device),
+        clearance_margin_m=clearance_margin_m,
+    )
 
 
 def focused_losses(
@@ -88,28 +182,9 @@ def focused_losses(
     if (focus_weight == 0 and clearance_weight == 0) or geometry.centers.shape[1] == 0:
         return fm, fm, zero, zero
 
-    # x1_hat - x1 contains only residual spline coordinates; fixed endpoints cancel.
-    delta = ((xt[:, 4:] + (1 - t) * prediction[:, 4:] - x1[:, 4:])
-             .reshape(-1, model.codec.knots, 2) * model.target_scale)
-    basis = torch.as_tensor(model.codec.basis, dtype=delta.dtype, device=delta.device)
-    path_delta = torch.einsum("hk,bkc->bhc", basis, delta)
-    estimated = geometry.decoded_targets + path_delta
-
-    local_weights = geometry.focus * conditioned[:, None]
-    local_error = path_delta.square().sum(dim=-1)
-    focus = (local_weights * local_error).sum() / local_weights.sum().clamp_min(1)
-
-    # Relative linear motion across each physical interval; closest approach on
-    # the swept segment, rather than only distance at sampled waypoints.
-    relative = estimated[:, None] - geometry.centers
-    start, step = relative[:, :, :-1], relative[:, :, 1:] - relative[:, :, :-1]
-    fraction = (-torch.sum(start * step, dim=-1) /
-                torch.sum(step.square(), dim=-1).clamp_min(1e-12)).clamp(0, 1)
-    closest = start + fraction[..., None] * step
-    clearance = torch.sqrt(closest.square().sum(dim=-1) + 1e-12) - geometry.radii[..., None]
-    violation = (clearance_margin_m - clearance).clamp_min(0).square()
-    valid = geometry.present[:, :, None] & conditioned[:, None, None]
-    # Normalize across active obstacle/segment pairs, not padded obstacles.
-    denominator = (valid.sum() * (estimated.shape[1] - 1)).clamp_min(1)
-    barrier = (violation * valid).sum() / denominator
+    clean_estimate = xt + (1 - t) * prediction
+    focus, barrier = path_geometry_losses(
+        model, clean_estimate, x1, geometry, conditioned,
+        clearance_margin_m=clearance_margin_m,
+    )
     return fm + focus_weight * focus + clearance_weight * barrier, fm, focus, barrier

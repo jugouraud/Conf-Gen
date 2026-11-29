@@ -16,9 +16,11 @@ from backend.src.expert.validate import run_expert_validation
 
 def run_expert_export(manifest: dict, attempts: list[dict], output: Path) -> list[dict]:
     config = ExpertConfig.from_record(manifest["config"])
+    planner_record = config.to_record()["planner"]
+    single_guidance = any("guidance_index" in row for row in manifest["scenes"])
     # The nominal shortest route may equal either signed route. Keep each label:
     # they are matched conditional targets, not accidental duplicate attempts.
-    matched_guidance = {g.name: g.side for g in config.guidance} == {
+    matched_guidance = not single_guidance and {g.name: g.side for g in config.guidance} == {
         "nominal": 0, "left": 1, "right": -1
     }
     candidates = defaultdict(list)
@@ -78,7 +80,8 @@ def run_expert_export(manifest: dict, attempts: list[dict], output: Path) -> lis
         scene_paths[job["scene_index"]].append(path)
         outcome.update(
             selected=True,
-            selection_reason="matched_guidance_target" if matched_guidance
+            selection_reason="single_guidance_training_target" if single_guidance
+            else "matched_guidance_target" if matched_guidance
             else "minimum_cost_validated_guess",
         )
         target = {
@@ -95,7 +98,7 @@ def run_expert_export(manifest: dict, attempts: list[dict], output: Path) -> lis
             "controls": result["controls"],
             "timestamps": result["timestamps"],
             "vehicle": asdict(config.vehicle),
-            "planner": asdict(config.planner),
+            "planner": planner_record,
             "solver": {
                 name: result.get(name)
                 for name in (

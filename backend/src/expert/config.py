@@ -83,10 +83,12 @@ class VehicleSettings:
 
 @dataclass(frozen=True)
 class PlannerSettings:
-    generation_method: str = "optimization"
+    generation_method: str = "procedural"
     procedural_candidates: int = 4
+    procedural_first_feasible: bool = False
     procedural_amplitude_range: tuple[float, float] = (1.15, 1.35)
     procedural_width_range: tuple[float, float] = (1.05, 1.25)
+    # Retained only to read optimizer-era frozen manifests; generation rejects them.
     optimizer_fallback: bool = False
     horizon: int = 16
     dt: float = 0.4
@@ -115,6 +117,8 @@ class PlannerSettings:
             raise ValueError("Unknown trajectory generation method")
         if type(self.procedural_candidates) is not int or not 1 <= self.procedural_candidates <= 8:
             raise ValueError("Procedural candidates must be 1..8")
+        if type(self.procedural_first_feasible) is not bool:
+            raise ValueError("Invalid first-feasible setting")
         if type(self.optimizer_fallback) is not bool:
             raise ValueError("Invalid optimizer fallback setting")
         for name in ("procedural_amplitude_range", "procedural_width_range"):
@@ -122,12 +126,10 @@ class PlannerSettings:
             if values.shape != (2,) or not np.isfinite(values).all() or np.any(values <= 0) or values[0] > values[1]:
                 raise ValueError(f"Invalid {name}")
             object.__setattr__(self, name, tuple(float(x) for x in values))
-        for name, maximum in (("horizon", 128), ("max_iterations", 5000)):
-            if (
-                type(getattr(self, name)) is not int
-                or not 1 <= getattr(self, name) <= maximum
-            ):
-                raise ValueError(f"Invalid {name}")
+        if type(self.horizon) is not int or not 1 <= self.horizon <= 128:
+            raise ValueError("Invalid horizon")
+        if type(self.max_iterations) is not int or not 1 <= self.max_iterations <= 5000:
+            raise ValueError("Invalid max_iterations")
         if (
             type(self.retries) is not int
             or not 0 <= self.retries <= 4
@@ -257,4 +259,7 @@ class ExpertConfig:
         )
 
     def to_record(self) -> dict:
-        return asdict(self)
+        record = asdict(self)
+        if not self.planner.procedural_first_feasible:
+            record["planner"].pop("procedural_first_feasible")
+        return record

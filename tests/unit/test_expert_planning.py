@@ -1,19 +1,34 @@
-"""Goal optimization, physical timing and independently checked constraints."""
+"""Physical timing, geometry and independently checked constraints."""
 
 from dataclasses import replace
 
 import numpy as np
 import pytest
 
-from backend.src.expert.config import Guidance, VehicleSettings
+from backend.src.expert.config import ExpertConfig, Guidance, VehicleSettings
 from backend.src.expert.geometry import timed_clearances
 from backend.src.expert.normalize import training_statistics
-from backend.src.expert.optimize import run_expert_optimization
+from backend.src.expert.prepare import run_expert_preparation
 from backend.src.expert.scenes import Scene, TimedObstacle, assign_groups
-from backend.src.expert.validate import run_expert_validation, validate_initial_scene
+from backend.src.expert.validate import run_expert_validation
 from backend.src.expert.vehicle import Vehicle
 
 pytestmark = pytest.mark.unit
+
+
+@pytest.mark.parametrize("legacy_field,value", [
+    ("generation_method", "optimization"),
+    ("optimizer_fallback", True),
+])
+def test_optimizer_era_config_is_readable_but_cannot_generate(
+    tmp_path, expert_config, expert_scenes, legacy_field, value
+):
+    planner = replace(expert_config.planner, **{legacy_field: value})
+    old = replace(expert_config, planner=planner)
+    restored = ExpertConfig.from_record(old.to_record())
+    assert getattr(restored.planner, legacy_field) == value
+    with pytest.raises(ValueError, match="Only procedural generation"):
+        run_expert_preparation(restored, expert_scenes, tmp_path, resume=False)
 
 
 def simple_solution(config, raw):
@@ -26,62 +41,7 @@ def simple_solution(config, raw):
     return config, scene, vehicle, states, controls, times
 
 
-def test_expert_solves_scene_and_goal_without_a_generated_reference(
-    expert_config, expert_scenes
-):
-    scene = Scene.from_record(expert_scenes[0])
-    result = run_expert_optimization(
-        scene, expert_config.guidance[0], expert_config, guess=0, seed=10
-    )
-    assert result["eligible"], result
-    assert (
-        result["validation"]["goal_error"]
-        <= expert_config.planner.goal_tolerance + 1e-6
-    )
-    assert result["validation"]["maximum_constraint_residual"] <= 1e-6
-    np.testing.assert_allclose(
-        np.asarray(result["states"])[1:] - np.asarray(result["states"])[:-1],
-        np.asarray(result["controls"]) * 0.5,
-        atol=1e-12,
-    )
-    np.testing.assert_array_equal(result["timestamps"], 100 + np.arange(9) * 0.5)
-
-
-def test_opposite_passages_preserve_scene_and_describe_distinct_solutions(
-    expert_config, expert_scenes
-):
-    raw = dict(
-        expert_scenes[0],
-        obstacles=[
-            {
-                "obstacle_id": "gate",
-                "times": [100.0, 104.0],
-                "centers": [[1.0, 0.0], [1.0, 0.0]],
-                "radius": 0.12,
-            }
-        ],
-    )
-    scene = Scene.from_record(raw)
-    config = replace(
-        expert_config,
-        planner=replace(expert_config.planner, initial_guess_offsets=(0.7,)),
-    )
-    references = []
-    for side in (1, -1):
-        result = run_expert_optimization(
-            scene, Guidance(str(side), side), config, guess=0, seed=10
-        )
-        assert result["eligible"], result["validation"]
-        assert all(
-            side * x > 0.3 for x in result["validation"]["passage_lateral_offsets"]
-        )
-        references.append(np.asarray(result["y_ref_star"]))
-    assert np.sqrt(np.mean((references[0] - references[1]) ** 2)) > 0.2
-    np.testing.assert_array_equal(scene.obstacles[0].centers, [[1, 0], [1, 0]])
-    assert scene.goal == (2, 0)
-
-
-def test_obstacle_turn_between_optimizer_knots_is_checked_at_absolute_time():
+def test_obstacle_turn_between_reference_knots_is_checked_at_absolute_time():
     obstacle = TimedObstacle(
         "moving",
         np.array([100, 100.5, 101]),
@@ -223,41 +183,6 @@ def test_bicycle_unwrapped_heading_sincos_output_and_actuators(
         scene, Guidance("free"), cfg, states, controls, times, vehicle.output(states)
     )
     assert "dynamics" in wrapped["reasons"]
-
-
-def test_invalid_initial_conditions_and_solver_deadline_are_explicit(
-    expert_config, expert_scenes
-):
-    scene = Scene.from_record(
-        dict(
-            expert_scenes[0],
-            obstacles=[
-                {
-                    "obstacle_id": "bad",
-                    "times": [100, 104],
-                    "centers": [[0, 0], [0, 0]],
-                    "radius": 0.2,
-                }
-            ],
-        )
-    )
-    assert "initial_obstacle_clearance" in validate_initial_scene(scene, expert_config)
-    assert (
-        run_expert_optimization(
-            scene, Guidance("free"), expert_config, guess=0, seed=1
-        )["status"]
-        == "invalid_scene_or_guidance"
-    )
-    times = iter([0.0, expert_config.planner.solver_timeout + 1])
-    result = run_expert_optimization(
-        Scene.from_record(expert_scenes[0]),
-        Guidance("free"),
-        expert_config,
-        guess=0,
-        seed=1,
-        clock=lambda: next(times, expert_config.planner.solver_timeout + 1),
-    )
-    assert result["status"] == "solver_timeout" and not result["eligible"]
 
 
 def test_group_partition_and_normalization_ignore_heldout_variants(

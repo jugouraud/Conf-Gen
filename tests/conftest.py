@@ -62,7 +62,7 @@ def expert_config():
 
     return ExpertConfig(
         VehicleSettings(),
-        PlannerSettings(horizon=8, dt=0.5, initial_guess_offsets=(0.0, 0.6)),
+        PlannerSettings(horizon=8, dt=0.5),
         DatasetSettings(seed=91),
         ExecutionSettings(workers=1),
         (Guidance("free"),),
@@ -86,3 +86,33 @@ def expert_scenes():
         }
         for i in range(4)
     ]
+
+
+@pytest.fixture
+def fixed_expert_data():
+    """Small, obstacle-free circuit dataset for generation boundary tests."""
+    from dataclasses import replace
+    from pathlib import Path
+
+    from backend.experiments.expert_trajectories.pipeline import read_configuration
+    from backend.experiments.expert_trajectories.scenes import run_scene_sampling
+    from backend.src.expert.config import Guidance
+
+    root = Path(__file__).resolve().parents[1]
+    preset = root / "backend/experiments/trajectory_flow/safe_training_200k.toml"
+    config, settings = read_configuration(preset)
+    config = replace(config, guidance=(Guidance("nominal"),))
+    settings = dict(settings, count=4)
+    settings.pop("training_guidance_weights")
+    scenes, _ = run_scene_sampling(settings, config)
+    return config, [dict(scene, obstacles=[]) for scene in scenes]
+
+
+@pytest.fixture
+def fixed_expert_config(fixed_expert_data):
+    return fixed_expert_data[0]
+
+
+@pytest.fixture
+def fixed_expert_scenes(fixed_expert_data):
+    return fixed_expert_data[1]

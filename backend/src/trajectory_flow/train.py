@@ -19,10 +19,18 @@ from backend.src.trajectory_flow.focused_loss import (
     LossGeometry,
     focused_losses,
     prepare_loss_geometry,
+    rollout_losses,
 )
 from backend.src.trajectory_flow.model import FlowArchitecture, TrajectoryFlowModel
 
-MAX_CHECKPOINT_METADATA_BYTES = 1024 * 1024
+MAX_CHECKPOINT_METADATA_BYTES = 12*1024 * 1024
+TRAINING_CHECKPOINT_INTERVAL_EPOCHS = 5
+TRAINING_RESUME_SCHEMA = "trajectory-flow-training-resume-v1"
+
+
+def _write_training_progress(output: Path, progress: dict) -> None:
+    """Publish a small atomic heartbeat for external read-only monitors."""
+    write_json(output / "progress.json", progress)
 
 
 @dataclass(frozen=True)
@@ -42,13 +50,18 @@ class TrainingSettings:
     clearance_weight: float = 0.0
     focus_sigma_m: float = 0.5
     clearance_margin_m: float = 0.12
-    require_matched_triplets: bool = False
+    rollout_focus_weight: float = 0.0
+    rollout_clearance_weight: float = 0.0
+    rollout_steps: int = 8
+    rollout_batch_size: int = 2
 
     def __post_init__(self) -> None:
         if any(type(value) is not int or not low <= value <= high for value, low, high in (
             (self.seed, 0, 2**32 - 1), (self.epochs, 1, 100000),
             (self.batch_size, 1, 4096), (self.patience, 1, 100000),
             (self.threads, 1, 32),
+            (self.rollout_steps, 1, 32),
+            (self.rollout_batch_size, 1, 256),
         )):
             raise ValueError("Invalid integer training budget")
         if any(isinstance(value, bool) or not isinstance(value, (int, float)) or (
@@ -62,10 +75,14 @@ class TrainingSettings:
             (self.clearance_weight, 0.0, 1000.0),
             (self.focus_sigma_m, 1e-5, 100.0),
             (self.clearance_margin_m, 0.0, 10.0),
+            (self.rollout_focus_weight, 0.0, 1000.0),
+            (self.rollout_clearance_weight, 0.0, 1000.0),
         )):
             raise ValueError("Invalid learning rate/dropout/gradient settings")
-        if type(self.require_matched_triplets) is not bool:
-            raise ValueError("require_matched_triplets must be boolean")
+        if (self.rollout_focus_weight or self.rollout_clearance_weight) and (
+            self.rollout_steps * min(self.rollout_batch_size, self.batch_size) > 256
+        ):
+            raise ValueError("Training rollout gradient budget exceeds 256 steps x examples")
         if self.device not in {"cpu", "cuda"}:
             raise ValueError("Supported training devices are cpu and cuda")
         if self.device == "cuda" and not torch.cuda.is_available():
@@ -81,7 +98,7 @@ def _batch_loss(
     settings: TrainingSettings,
     *,
     training: bool,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, ...]:
     """FM plus conditioned-only obstacle-local geometric regularization."""
     device = model.target_mean.device
     x0 = x1.clone()
@@ -97,12 +114,31 @@ def _batch_loss(
         drop_mask=drop,
     )
     conditioned = ~drop if drop is not None else torch.ones(len(rows), dtype=torch.bool, device=device)
-    return focused_losses(
+    total, fm, focus, barrier = focused_losses(
         model, x1, xt, t, prediction, velocity, geometry, conditioned,
         focus_weight=settings.focus_weight,
         clearance_weight=settings.clearance_weight,
         clearance_margin_m=settings.clearance_margin_m,
     )
+    rollout_focus, rollout_barrier = fm.new_zeros(()), fm.new_zeros(())
+    if (settings.rollout_focus_weight or settings.rollout_clearance_weight) and (
+        geometry.centers.shape[1] > 0
+    ):
+        eligible = torch.nonzero(conditioned, as_tuple=False).flatten().tolist()
+        selected = torch.randperm(len(eligible), generator=generator)[
+            :settings.rollout_batch_size
+        ].tolist()
+        indices = [eligible[j] for j in selected]
+        if indices:
+            rollout_focus, rollout_barrier = rollout_losses(
+                model, x0[indices], x1[indices],
+                tuple(rows[i] for i in indices), geometry.take(indices),
+                steps=settings.rollout_steps,
+                clearance_margin_m=settings.clearance_margin_m,
+            )
+            total = (total + settings.rollout_focus_weight * rollout_focus
+                     + settings.rollout_clearance_weight * rollout_barrier)
+    return total, fm, focus, barrier, rollout_focus, rollout_barrier
 
 
 def _epoch_loss(
@@ -113,11 +149,11 @@ def _epoch_loss(
     settings: TrainingSettings,
     generator: torch.Generator,
     optimizer: torch.optim.Optimizer | None,
-) -> tuple[float, float, float, float]:
+) -> tuple[float, ...]:
     training = optimizer is not None
     model.train(training)
     order = torch.randperm(len(rows), generator=generator).tolist() if training else list(range(len(rows)))
-    weighted, count = np.zeros(4, dtype=np.float64), 0
+    weighted, count = np.zeros(6, dtype=np.float64), 0
     for index in range(0, len(order), settings.batch_size):
         indices = order[index:index + settings.batch_size]
         batch = tuple(rows[j] for j in indices)
@@ -141,9 +177,16 @@ def _epoch_loss(
 
 def _publish_weights(path: Path, state: dict) -> None:
     """A complete state_dict only; never serialize Python model objects."""
+    _publish_torch_artifact(path, state, prefix=".weights.")
+
+
+def _publish_torch_artifact(path: Path, state: dict, *, prefix: str) -> None:
+    """Atomically publish a tensor-only PyTorch artifact."""
     temporary = None
     try:
-        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".weights.", suffix=".tmp", delete=False) as stream:
+        with tempfile.NamedTemporaryFile(
+            dir=path.parent, prefix=prefix, suffix=".tmp", delete=False
+        ) as stream:
             temporary = Path(stream.name)
         torch.save(state, temporary)
         os.replace(temporary, path)
@@ -152,30 +195,140 @@ def _publish_weights(path: Path, state: dict) -> None:
             temporary.unlink(missing_ok=True)
 
 
+def _resume_fingerprint(
+    prepared: PreparedTraining,
+    architecture: FlowArchitecture,
+    settings: TrainingSettings,
+    source_fingerprints: dict[str, str],
+) -> str:
+    def groups_sha256(groups: tuple[str, ...]) -> str:
+        encoded = json.dumps(groups, separators=(",", ":"), ensure_ascii=False).encode()
+        return hashlib.sha256(encoded).hexdigest()
+
+    identity = {
+        "schema": TRAINING_RESUME_SCHEMA,
+        "dataset_id": prepared.dataset_id,
+        "manifest_sha256": prepared.manifest_sha256,
+        "fit_count": len(prepared.fit),
+        "validation_count": len(prepared.validation),
+        "fit_groups_sha256": groups_sha256(prepared.fit_groups),
+        "validation_groups_sha256": groups_sha256(prepared.validation_groups),
+        "guidance": prepared.guidance,
+        "horizon": prepared.horizon,
+        "dt": prepared.dt,
+        "footprint_radius": prepared.footprint_radius,
+        "architecture": architecture.to_record(),
+        "settings": asdict(settings),
+        "source_sha256": source_fingerprints,
+        "torch_version": torch.__version__,
+    }
+    encoded = json.dumps(
+        identity, sort_keys=True, allow_nan=False, separators=(",", ":")
+    ).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _capture_numpy_rng() -> dict:
+    name, keys, position, has_gauss, cached_gaussian = np.random.get_state()
+    return {
+        "name": name,
+        "keys": keys.tolist(),
+        "position": position,
+        "has_gauss": has_gauss,
+        "cached_gaussian": cached_gaussian,
+    }
+
+
+def _restore_numpy_rng(state: dict) -> None:
+    np.random.set_state((
+        state["name"],
+        np.asarray(state["keys"], dtype=np.uint32),
+        state["position"],
+        state["has_gauss"],
+        state["cached_gaussian"],
+    ))
+
+
+def _write_resume_checkpoint(path: Path, state: dict) -> None:
+    _publish_torch_artifact(path, state, prefix=".training-resume.")
+
+
+def _load_resume_checkpoint(path: Path, fingerprint: str) -> dict:
+    state = torch.load(path, map_location="cpu", weights_only=True)
+    required = {
+        "schema", "fingerprint", "epoch", "early_stopped", "model_state",
+        "optimizer_state", "schedule_state", "generator_state", "python_rng_state",
+        "numpy_rng_state", "torch_rng_state", "cuda_rng_state", "history",
+        "best_loss", "best_mse", "best_epoch", "best_state", "stale",
+        "elapsed_seconds",
+    }
+    if not isinstance(state, dict) or set(state) != required or (
+        state["schema"] != TRAINING_RESUME_SCHEMA
+        or state["fingerprint"] != fingerprint
+    ):
+        raise ValueError("Resume checkpoint does not match this training run")
+    if type(state["epoch"]) is not int or state["epoch"] < 1 or (
+        type(state["early_stopped"]) is not bool
+        or type(state["best_epoch"]) is not int
+        or type(state["stale"]) is not int
+        or not isinstance(state["history"], list)
+        or len(state["history"]) != state["epoch"]
+        or not isinstance(state["model_state"], dict)
+        or not isinstance(state["best_state"], dict)
+        or not isinstance(state["optimizer_state"], dict)
+        or not isinstance(state["schedule_state"], dict)
+        or not isinstance(state["generator_state"], torch.Tensor)
+        or not isinstance(state["torch_rng_state"], torch.Tensor)
+        or not np.isfinite(state["best_loss"])
+        or not np.isfinite(state["best_mse"])
+        or not np.isfinite(state["elapsed_seconds"])
+        or state["elapsed_seconds"] < 0
+    ):
+        raise ValueError("Resume checkpoint has invalid training state")
+    return state
+
+
 def run_flow_training(
     prepared: PreparedTraining,
     architecture: FlowArchitecture,
     settings: TrainingSettings,
     output: Path,
     *,
-    initial_checkpoint: Path | None = None,
-    initial_sha256: str | None = None,
+    resume_from: Path | None = None,
 ) -> dict:
-    """Train a new immutable run, optionally initialized from verified prior weights.
+    """Train or resume one model from the selected expert training split.
 
-    Output owns weights.pt (strict safe state_dict), metadata.json, history.json.
-    A failed run does not publish metadata.json and cannot be loaded as complete.
+    Saves a restricted, resumable training state every five epochs. Output owns
+    weights.pt (strict safe state_dict), metadata.json and history.json when complete.
     """
-    if (initial_checkpoint is None) != (initial_sha256 is None):
-        raise ValueError("Warm start requires both checkpoint directory and trusted SHA-256")
     if (architecture.horizon, architecture.dt) != (prepared.horizon, prepared.dt):
         raise ValueError("Architecture differs from expert physical indexing")
-    if output.exists() and any(output.iterdir()):
-        raise ValueError("Training output must be new/empty; no implicit resume")
+    if resume_from is not None and not resume_from.is_file():
+        raise ValueError(f"Resume checkpoint does not exist: {resume_from}")
+    if output.exists():
+        if not output.is_dir():
+            raise ValueError("Training output must be a directory")
+        existing = {item.name for item in output.iterdir()}
+        if existing and resume_from is None and existing != {"progress.json"}:
+            raise ValueError("Training output is nonempty; provide a resume checkpoint")
+        if existing - {"progress.json", "training-resume.pt", "weights.pt", "history.json"}:
+            raise ValueError("Training output contains unexpected or completed artifacts")
     output.mkdir(parents=True, exist_ok=True)
+    started = time.perf_counter()
+    _write_training_progress(output, {
+        "schema": "trajectory-flow-progress-v1",
+        "state": "preparing",
+        "fit_targets": len(prepared.fit),
+        "validation_targets": len(prepared.validation),
+        "epochs": settings.epochs,
+        "device": settings.device,
+    })
     source_dir = Path(__file__).parent
     source_names = ("model.py", "data.py", "train.py", "sample.py", "representation.py", "focused_loss.py")
     fingerprints = {name: calculate_file_sha256(source_dir / name) for name in source_names}
+    resume_fingerprint = _resume_fingerprint(
+        prepared, architecture, settings, fingerprints
+    )
     torch.set_num_threads(settings.threads)
     torch.manual_seed(settings.seed)
     np.random.seed(settings.seed)
@@ -183,20 +336,10 @@ def run_flow_training(
     if any(row.track != architecture.track for row in (*prepared.fit, *prepared.validation)):
         raise ValueError("Training scene track differs from model fixed-track geometry")
     model = TrajectoryFlowModel(architecture, prepared.guidance).to(settings.device)
-    initialized_from = None
-    if initial_checkpoint is None:
-        model.set_normalization(
-            np.stack([row.target for row in prepared.fit]),
-            [row.context for row in prepared.fit],
-        )
-    else:
-        parent = load_flow_checkpoint(initial_checkpoint, expected_sha256=initial_sha256)
-        if parent.architecture != architecture or dict(parent.guidance) != prepared.guidance:
-            raise ValueError("Warm-start architecture or guidance catalogue differs")
-        # Preserve spline/ego normalization across all phases: refitting would
-        # change the learned flow's coordinate system without transforming weights.
-        model.load_state_dict(parent.state_dict(), strict=True)
-        initialized_from = {"model_revision": parent.revision, "weights_sha256": initial_sha256}
+    model.set_normalization(
+        np.stack([row.target for row in prepared.fit]),
+        [row.context for row in prepared.fit],
+    )
     # Fixed contexts/labels: project paths to spline coordinates once, not per epoch.
     fit_latents = model.normalize(
         torch.as_tensor(np.stack([row.target for row in prepared.fit])),
@@ -223,25 +366,65 @@ def run_flow_training(
     history, best_loss, best_mse, best_epoch, best_state, stale = (
         [], float("inf"), float("inf"), 0, None, 0
     )
-    started = time.perf_counter()
+    start_epoch, elapsed_before_resume, resume_early_stopped = 0, 0.0, False
+    if resume_from is not None:
+        resume = _load_resume_checkpoint(resume_from, resume_fingerprint)
+        if resume["epoch"] > settings.epochs or (
+            settings.device == "cuda" and not isinstance(resume["cuda_rng_state"], list)
+        ):
+            raise ValueError("Resume checkpoint is incompatible with the requested run")
+        model.load_state_dict(resume["model_state"], strict=True)
+        optimizer.load_state_dict(resume["optimizer_state"])
+        schedule.load_state_dict(resume["schedule_state"])
+        generator.set_state(resume["generator_state"])
+        random.setstate(resume["python_rng_state"])
+        _restore_numpy_rng(resume["numpy_rng_state"])
+        torch.set_rng_state(resume["torch_rng_state"])
+        if settings.device == "cuda":
+            torch.cuda.set_rng_state_all(resume["cuda_rng_state"])
+        history = resume["history"]
+        best_loss = float(resume["best_loss"])
+        best_mse = float(resume["best_mse"])
+        best_epoch = resume["best_epoch"]
+        best_state = resume["best_state"]
+        stale = resume["stale"]
+        start_epoch = resume["epoch"]
+        elapsed_before_resume = float(resume["elapsed_seconds"])
+        resume_early_stopped = resume["early_stopped"]
+    latest_checkpoint_epoch = start_epoch
+    _write_training_progress(output, {
+        "schema": "trajectory-flow-progress-v1",
+        "state": "training",
+        "fit_targets": len(prepared.fit),
+        "validation_targets": len(prepared.validation),
+        "epochs": settings.epochs,
+        "device": settings.device,
+        "epoch": start_epoch,
+        "resume_checkpoint_epoch": latest_checkpoint_epoch,
+        "elapsed_seconds": elapsed_before_resume,
+    })
     print(
-        "Training blank trajectory flow field: "
+        ("Resuming" if resume_from is not None else "Training blank")
+        + " trajectory flow field: "
         f"{len(prepared.fit)} fit targets, {len(prepared.validation)} validation targets, "
-        f"up to {settings.epochs} epochs on {settings.device}.",
+        f"starting at epoch {start_epoch}/{settings.epochs} on {settings.device}.",
         flush=True,
     )
-    for epoch in range(1, settings.epochs + 1):
-        train_total, train_mse, train_focus, train_clearance = _epoch_loss(
+    for epoch in (() if resume_early_stopped else range(start_epoch + 1, settings.epochs + 1)):
+        (train_total, train_mse, train_focus, train_clearance,
+         train_rollout_focus, train_rollout_clearance) = _epoch_loss(
             model, prepared.fit, fit_latents, fit_geometry, settings, generator, optimizer
         )
         # The same held-out (x0,t) stream each epoch makes selection comparable.
         validation_generator = torch.Generator(device="cpu").manual_seed(settings.seed + 2)
-        validation_total, validation_mse, validation_focus, validation_clearance = _epoch_loss(
+        (validation_total, validation_mse, validation_focus, validation_clearance,
+         validation_rollout_focus, validation_rollout_clearance) = _epoch_loss(
             model, prepared.validation, validation_latents, validation_geometry,
             settings, validation_generator, None,
         )
         if not all(np.isfinite(value) for value in (
-            validation_total, validation_mse, validation_focus, validation_clearance
+            validation_total, validation_mse, validation_focus, validation_clearance,
+            validation_rollout_focus, validation_rollout_clearance
         )):
             raise ValueError("Nonfinite held-out flow loss")
         history.append({
@@ -249,6 +432,10 @@ def run_flow_training(
             "train_objective": train_total, "validation_objective": validation_total,
             "train_focus_m2": train_focus, "validation_focus_m2": validation_focus,
             "train_clearance_m2": train_clearance, "validation_clearance_m2": validation_clearance,
+            "train_rollout_focus_m2": train_rollout_focus,
+            "validation_rollout_focus_m2": validation_rollout_focus,
+            "train_rollout_clearance_m2": train_rollout_clearance,
+            "validation_rollout_clearance_m2": validation_rollout_clearance,
         })
         if validation_total < best_loss - 1e-8:
             best_loss, best_mse, best_epoch, stale = validation_total, validation_mse, epoch, 0
@@ -256,15 +443,65 @@ def run_flow_training(
         else:
             stale += 1
         schedule.step()
+        elapsed = elapsed_before_resume + time.perf_counter() - started
+        early_stopped = stale >= settings.patience
+        if (
+            epoch % TRAINING_CHECKPOINT_INTERVAL_EPOCHS == 0
+            or epoch == settings.epochs
+            or early_stopped
+        ):
+            resume_state = {
+                "schema": TRAINING_RESUME_SCHEMA,
+                "fingerprint": resume_fingerprint,
+                "epoch": epoch,
+                "early_stopped": early_stopped,
+                "model_state": {
+                    key: value.detach().cpu().clone()
+                    for key, value in model.state_dict().items()
+                },
+                "optimizer_state": optimizer.state_dict(),
+                "schedule_state": schedule.state_dict(),
+                "generator_state": generator.get_state(),
+                "python_rng_state": random.getstate(),
+                "numpy_rng_state": _capture_numpy_rng(),
+                "torch_rng_state": torch.get_rng_state(),
+                "cuda_rng_state": (
+                    torch.cuda.get_rng_state_all() if settings.device == "cuda" else None
+                ),
+                "history": history,
+                "best_loss": best_loss,
+                "best_mse": best_mse,
+                "best_epoch": best_epoch,
+                "best_state": best_state,
+                "stale": stale,
+                "elapsed_seconds": elapsed,
+            }
+            _write_resume_checkpoint(output / "training-resume.pt", resume_state)
+            latest_checkpoint_epoch = epoch
+        _write_training_progress(output, {
+            "schema": "trajectory-flow-progress-v1",
+            "state": "training",
+            "fit_targets": len(prepared.fit),
+            "validation_targets": len(prepared.validation),
+            "epochs": settings.epochs,
+            "device": settings.device,
+            "epoch": epoch,
+            "resume_checkpoint_epoch": latest_checkpoint_epoch,
+            "train_mse": train_mse,
+            "validation_mse": validation_mse,
+            "validation_objective": validation_total,
+            "best_epoch": best_epoch,
+            "elapsed_seconds": elapsed,
+        })
         print(
             f"Flow epoch {epoch}/{settings.epochs}: train_mse={train_mse:.6g}, "
             f"validation_mse={validation_mse:.6g}, "
             f"validation_objective={validation_total:.6g}, best={best_loss:.6g} "
             f"(epoch {best_epoch}, stale {stale}/{settings.patience}, "
-            f"elapsed {time.perf_counter() - started:.1f}s).",
+            f"elapsed {elapsed:.1f}s).",
             flush=True,
         )
-        if stale >= settings.patience:
+        if early_stopped:
             print("Flow training stopped early: validation patience exhausted.", flush=True)
             break
     if best_state is None:
@@ -285,24 +522,27 @@ def run_flow_training(
         "schema": "trajectory-flow-checkpoint-v1",
         "model_revision": revision,
         "weights_sha256": digest,
-        "initialized_from": initialized_from,
         "architecture": architecture.to_record(),
         "guidance": prepared.guidance,
         "dataset_id": prepared.dataset_id,
         "expert_manifest_sha256": prepared.manifest_sha256,
-        "replay_provenance": prepared.replay_provenance,
         "fit_groups": prepared.fit_groups,
         "validation_groups": prepared.validation_groups,
         "fit_targets": len(prepared.fit),
         "validation_targets": len(prepared.validation),
         "settings": asdict(settings),
+        "training_checkpoint_interval_epochs": TRAINING_CHECKPOINT_INTERVAL_EPOCHS,
         "seed": settings.seed,
         "best_epoch": best_epoch,
         "best_validation_mse": best_mse,
         "best_validation_objective": best_loss,
         "epochs_run": len(history),
         "flow_coupling": "endpoints fixed; spline q0~N(0,I), t~U(0,1), qt=(1-t)*q0+t*q1, u=q1-q0; G=0",
-        "geometric_objective": "conditional x1_hat=xt+(1-t)*v; expert-proximity path MSE + linear-relative-motion swept clearance hinge",
+        "geometric_objective": (
+            "conditioned one-step clean estimate; local path MSE and risk-window "
+            "swept clearance; optional differentiable Heun rollout on a seeded "
+            "conditioned subset with the same local losses"
+        ),
         "normalization": "fit-groups only; spline coefficient and ego moments; buffers in state_dict",
         "source_sha256": fingerprints,
         "torch_version": torch.__version__,
@@ -310,11 +550,24 @@ def run_flow_training(
     # Full metadata is written last, acting as a completion marker.
     write_json(output / "history.json", history)
     write_json(output / "metadata.json", metadata)
+    _write_training_progress(output, {
+        "schema": "trajectory-flow-progress-v1",
+        "state": "complete",
+        "fit_targets": len(prepared.fit),
+        "validation_targets": len(prepared.validation),
+        "epochs": settings.epochs,
+        "epoch": len(history),
+        "best_epoch": best_epoch,
+        "best_validation_mse": best_mse,
+        "resume_checkpoint_epoch": latest_checkpoint_epoch,
+        "elapsed_seconds": elapsed_before_resume + time.perf_counter() - started,
+    })
     print(
         "Trajectory flow training complete: "
         f"best epoch {best_epoch}, validation_mse={best_mse:.6g}, "
         f"validation_objective={best_loss:.6g}, "
-        f"{len(history)} epochs, {time.perf_counter() - started:.1f}s elapsed.",
+        f"{len(history)} epochs, "
+        f"{elapsed_before_resume + time.perf_counter() - started:.1f}s elapsed.",
         flush=True,
     )
     return dict(metadata, model=model)

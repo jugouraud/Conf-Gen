@@ -25,7 +25,6 @@ generation_method = "procedural"
 procedural_candidates = 1
 procedural_amplitude_range = [0.025, 1.1]
 procedural_width_range = [0.65, 1.2]
-optimizer_fallback = false
 horizon = 96
 dt = 0.4
 terminal_mode = "goal"
@@ -39,19 +38,12 @@ terminal_weight = 30.0
 effort_weight = 0.1
 smoothness_weight = 0.2
 passage_extra = 0.05
-initial_guess_offsets = [0.9, 1.5]
 retries = 0
-retry_jitter = 0.03
-max_iterations = 160
-ftol = 0.00000001
 validation_tolerance = 0.000001
-solver_timeout = 10.0
-require_convergence = true
 
 [execution]
 workers = 2
 threads_per_worker = 1
-startup_timeout = 15.0
 
 [[guidance]]
 name = "shortest"

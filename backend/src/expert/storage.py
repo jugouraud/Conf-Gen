@@ -12,15 +12,15 @@ import numpy as np
 
 from backend.src.common.storage import write_json
 
-MAX_JSON_BYTES = 64 * 1024 * 1024
-MAX_EXPERT_TRAJECTORIES = 50_000
-# A 50,000-scene frozen manifest is about 730 MiB. Persisted records need a
+MAX_JSON_BYTES = 12*2048**3
+MAX_EXPERT_TRAJECTORIES = 200_000
+# A 200,000-scene frozen manifest is about 2.9 GiB. Persisted records need a
 # separate bounded limit; individual JSONL rows and worker IPC remain capped
 # by MAX_JSON_BYTES.
-MAX_RECORD_BYTES = 1024 * 1024 * 1024
-# A complete 50,000-target export is about 1.7 GiB; leave bounded headroom for
+MAX_RECORD_BYTES = 8*1024**3
+# A complete 200,000-target export is about 6.8 GiB; leave bounded headroom for
 # legitimate scene and trajectory variation while preserving a finite limit.
-MAX_DATASET_JSONL_BYTES = 2 * 1024 * 1024 * 1024
+MAX_DATASET_JSONL_BYTES = 8 * 1024 * 1024 * 1024
 OPERATIONAL_SOURCE_FILES = frozenset(
     {
         "backend/src/expert/audit.py",
@@ -99,10 +99,11 @@ def parse_json(data: bytes, *, maximum_bytes: int = MAX_JSON_BYTES) -> object:
 
 
 def read_record(path: Path) -> object:
+    size = path.stat().st_size
+    if size > MAX_RECORD_BYTES:
+        raise ValueError("Record byte limit exceeded")
     with path.open("rb") as stream:
-        return parse_json(
-            stream.read(MAX_RECORD_BYTES + 1), maximum_bytes=MAX_RECORD_BYTES
-        )
+        return parse_json(stream.read(size), maximum_bytes=MAX_RECORD_BYTES)
 
 
 def publish_record(path: Path, value: object) -> None:

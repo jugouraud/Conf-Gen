@@ -5,9 +5,12 @@ import pytest
 import torch
 
 from backend.src.control.contracts import Context
-from backend.src.trajectory_flow.focused_loss import focused_losses, prepare_loss_geometry
 from backend.src.mpc.geometry import Obstacle
 from backend.src.trajectory_flow.data import FlowExample, split_training_groups
+from backend.src.trajectory_flow.focused_loss import (
+    focused_losses,
+    prepare_loss_geometry,
+)
 from backend.src.trajectory_flow.model import FlowArchitecture, TrajectoryFlowModel
 from backend.src.trajectory_flow.sample import run_flow_sampling
 
@@ -55,7 +58,6 @@ def test_obstacle_permutation_and_padding_invariance(flow_model):
 def test_flow_interpolation_target_and_parameter_update(flow_model):
     scene = context(obstacles=(moving_obstacle(1.0),))
     y = np.stack((np.linspace(0, 2, 5), np.zeros(5)), axis=-1)
-    row = FlowExample(scene, "free", y, scene.episode)
     flow_model.set_normalization(y[None], [scene])
     generator = torch.Generator().manual_seed(3)
     t = torch.rand((1, 1), generator=generator)
@@ -63,7 +65,7 @@ def test_flow_interpolation_target_and_parameter_update(flow_model):
     x0 = x1.clone()
     x0[:, 4:] = torch.randn((1, flow_model.codec.dimension - 4), generator=generator)
     xt, target_velocity = (1 - t) * x0 + t * x1, x1 - x0
-    assert torch.allclose(xt - x0, t * target_velocity)
+    torch.testing.assert_close(xt, x0 + t * target_velocity)
     assert torch.allclose(flow_model.decode(x1[0]), torch.as_tensor(y, dtype=torch.float32), atol=1e-5)
 
     optimizer = torch.optim.AdamW(flow_model.parameters(), lr=0.002)

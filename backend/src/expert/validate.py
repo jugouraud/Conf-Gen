@@ -1,11 +1,11 @@
-"""Independent final-export checks; never trusts the optimizer's success flag."""
+"""Independent final-export checks for generated references."""
 
 import numpy as np
 
 from backend.src.expert.config import ExpertConfig, Guidance
 from backend.src.expert.geometry import (
-    scene_boundary_clearances,
     passage_laterals,
+    scene_boundary_clearances,
     timed_clearances,
 )
 from backend.src.expert.scenes import Scene
@@ -19,8 +19,6 @@ def validate_initial_scene(scene: Scene, config: ExpertConfig) -> list[str]:
     if state.shape != (vehicle.state_dimension,):
         return ["initial_state_dimension"]
     reasons = []
-    if p.generation_method == "procedural" and scene.track is None:
-        reasons.append("missing_fixed_track")
     if np.any(state < v.state_lower) or np.any(state > v.state_upper):
         reasons.append("initial_state_bounds")
     if np.linalg.norm(np.asarray(scene.goal) - state[:2]) <= p.goal_tolerance:
@@ -90,7 +88,7 @@ def run_expert_validation(
     """Validate serialized target semantics independently of planning_constraints.
 
     Returns finite diagnostics (None for obstacle-free clearance) and reasons.
-    No optimizer status or previously stored validation can grant acceptance.
+    No generator status or previously stored validation can grant acceptance.
     """
     p, v = config.planner, config.vehicle
     vehicle = Vehicle(v, p.dt)

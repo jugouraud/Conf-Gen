@@ -6,138 +6,31 @@ import numpy as np
 
 from backend.src.common.storage import calculate_file_sha256
 from backend.src.expert.config import ExpertConfig
-from backend.src.expert.storage import MAX_EXPERT_TRAJECTORIES, read_record
+from backend.src.expert.storage import MAX_EXPERT_TRAJECTORIES, json_data, read_record
 
 
-def _sample_legacy_scenes(
-    settings: dict, config: ExpertConfig, supplied: Path | None = None
-) -> tuple[list[dict], dict]:
-    if supplied is not None:
-        record = read_record(supplied)
-        if (
-            not isinstance(record, dict)
-            or set(record) != {"schema", "scenes"}
-            or record["schema"] != "expert-scenes-v1"
-        ):
-            raise ValueError("Unknown user scene schema")
-        return record["scenes"], {
-            "kind": "user_provided",
-            "sha256": calculate_file_sha256(supplied),
-        }
-    ranges = (
-        "start_time_range",
-        "map_width_range",
-        "map_height_range",
-        "goal_distance_range",
-        "initial_y_range",
-        "obstacle_radius_range",
-        "obstacle_speed_range",
-    )
-    if set(settings) != {
-        *ranges,
-        "count",
-        "obstacle_count",
-        "moving_fraction",
-        "invalid_initial_fraction",
-    }:
-        raise ValueError("Unknown procedural scene setting")
-    for name in ranges:
-        value = np.asarray(settings[name])
-        if value.shape != (2,) or not np.isfinite(value).all() or value[0] > value[1]:
-            raise ValueError("Invalid procedural sampling range")
-    if type(settings["count"]) is not int or not 4 <= settings["count"] <= MAX_EXPERT_TRAJECTORIES:
-        raise ValueError(f"Procedural scene count must be 4..{MAX_EXPERT_TRAJECTORIES}")
+def _read_supplied_scenes(path: Path) -> tuple[list[dict], dict]:
+    record = read_record(path)
     if (
-        type(settings["obstacle_count"]) is not int
-        or not 0 <= settings["obstacle_count"] <= 8
+        not isinstance(record, dict)
+        or set(record) != {"schema", "scenes"}
+        or record["schema"] != "expert-scenes-v1"
     ):
-        raise ValueError("Invalid obstacle count")
-    if any(
-        not 0 <= settings[name] <= 1
-        for name in ("moving_fraction", "invalid_initial_fraction")
-    ):
-        raise ValueError("Invalid procedural probability")
-    scenes = []
-    # Independent deterministic child streams; worker order never samples scenes.
-    children = np.random.SeedSequence(config.dataset.seed).spawn(settings["count"])
-    for index, sequence in enumerate(children):
-        rng = np.random.default_rng(sequence)
-        values = {name: float(rng.uniform(*settings[name])) for name in ranges}
-        start_time = values["start_time_range"]
-        duration = config.planner.horizon * config.planner.dt
-        times = start_time + np.array([0, 0.35, 0.7, 1.0]) * duration
-        initial = np.array([0.3, values["initial_y_range"]])
-        goal = initial + np.array([values["goal_distance_range"], 0.0])
-        obstacles = []
-        for obstacle_index in range(settings["obstacle_count"]):
-            position = initial + np.array(
-                [
-                    values["goal_distance_range"]
-                    * (obstacle_index + 1)
-                    / (settings["obstacle_count"] + 1),
-                    rng.uniform(-0.12, 0.12),
-                ]
-            )
-            centers = [position]
-            moving = rng.random() < settings["moving_fraction"]
-            for dt in np.diff(times):
-                velocity = (
-                    rng.uniform(*settings["obstacle_speed_range"], 2)
-                    if moving
-                    else np.zeros(2)
-                )
-                centers.append(centers[-1] + dt * velocity)
-            if (
-                obstacle_index == 0
-                and rng.random() < settings["invalid_initial_fraction"]
-            ):
-                # Intentional invalid cases exercise rejection records; never resample them away.
-                centers[0] = initial.copy()
-            obstacles.append(
-                {
-                    "obstacle_id": f"obstacle-{obstacle_index}",
-                    "times": times.tolist(),
-                    "centers": np.asarray(centers).tolist(),
-                    "radius": float(rng.uniform(*settings["obstacle_radius_range"])),
-                }
-            )
-        state = (
-            initial.tolist()
-            if config.vehicle.kind == "velocity_disc"
-            else [*initial.tolist(), 0.0, 0.0, 0.0]
-        )
-        scenes.append(
-            {
-                "scene_id": f"scene-{index:04d}",
-                "group_id": f"episode-{index:04d}",
-                "map_id": f"map-{index:04d}",
-                "bounds": [
-                    -1.0,
-                    -1.0 + values["map_width_range"],
-                    -values["map_height_range"] / 2,
-                    values["map_height_range"] / 2,
-                ],
-                "start_time": start_time,
-                "initial_state": state,
-                "initial_velocity": [0.0, 0.0],
-                "goal": goal.tolist(),
-                "goal_heading": 0.0 if config.vehicle.kind == "bicycle" else None,
-                "obstacles": obstacles,
-            }
-        )
-    return scenes, {
-        "kind": "procedural",
-        "settings": settings,
-        "seed": config.dataset.seed,
-        "rng": "numpy.SeedSequence child streams / PCG64",
+        raise ValueError("Unknown user scene schema")
+    return record["scenes"], {
+        "kind": "user_provided",
+        "sha256": calculate_file_sha256(path),
     }
+
 
 def run_scene_sampling(
     settings: dict, config: ExpertConfig, supplied: Path | None = None
 ) -> tuple[list[dict], dict]:
     """Sample forward arcs with one fixed obstacle on a fixed circuit."""
-    if supplied is not None or "track" not in settings:
-        return _sample_legacy_scenes(settings, config, supplied)
+    if supplied is not None:
+        return _read_supplied_scenes(supplied)
+    if "track" not in settings:
+        raise ValueError("Fixed-circuit sampling requires a track")
     from dataclasses import asdict
 
     from backend.src.expert.track import TrackSpec, track_for
@@ -146,7 +39,10 @@ def run_scene_sampling(
         "goal_arc_range", "obstacle_fraction_range", "obstacle_lateral_range",
         "obstacle_radius_range",
     )
-    allowed = {*ranges, "count", "track", "centerline_endpoints", "centerline_fraction"}
+    allowed = {
+        *ranges, "count", "track", "centerline_endpoints", "centerline_fraction",
+        "start_index", "total_count", "training_guidance_weights", "initial_speed_range",
+    }
     if not set(settings) <= allowed or not {*ranges, "count", "track"} <= set(settings):
         raise ValueError("Unknown fixed-circuit sampling settings")
     for name in ranges:
@@ -155,6 +51,14 @@ def run_scene_sampling(
             raise ValueError(f"Invalid {name}")
     if type(settings["count"]) is not int or not 4 <= settings["count"] <= MAX_EXPERT_TRAJECTORIES:
         raise ValueError(f"Scene count must be 4..{MAX_EXPERT_TRAJECTORIES}")
+    start_index = settings.get("start_index", 0)
+    total_count = settings.get("total_count", settings["count"])
+    if (
+        type(start_index) is not int or type(total_count) is not int
+        or start_index < 0 or total_count < settings["count"]
+        or start_index + settings["count"] > total_count
+    ):
+        raise ValueError("Invalid fixed-circuit sampling shard")
     centerline_endpoints = settings.get("centerline_endpoints", False)
     centerline_fraction = settings.get("centerline_fraction", 0.0)
     if type(centerline_endpoints) is not bool:
@@ -163,6 +67,20 @@ def run_scene_sampling(
             or not np.isfinite(centerline_fraction) or not 0 <= centerline_fraction <= 1
             or (centerline_endpoints and centerline_fraction)):
         raise ValueError("Invalid or conflicting centerline_fraction")
+    guidance_weights = settings.get("training_guidance_weights")
+    if guidance_weights is not None:
+        weights = np.asarray(guidance_weights, dtype=float)
+        if (weights.shape != (3,) or not np.isfinite(weights).all()
+                or np.any(weights <= 0) or not np.isclose(weights.sum(), 1)
+                or [(g.name, g.side) for g in config.guidance]
+                != [("nominal", 0), ("left", 1), ("right", -1)]):
+            raise ValueError("Training guidance mix requires nominal/left/right weights")
+    speed_range = settings.get("initial_speed_range", [0.0, 0.0])
+    if (not isinstance(speed_range, list) or len(speed_range) != 2
+            or any(isinstance(v, bool) or not isinstance(v, (int, float))
+                   or not np.isfinite(v) for v in speed_range)
+            or not 0 <= speed_range[0] <= speed_range[1] <= config.vehicle.max_speed):
+        raise ValueError("Invalid initial_speed_range")
     spec = TrackSpec(**settings["track"])
     track = track_for(spec)
     margin = config.vehicle.footprint_radius + config.planner.required_clearance
@@ -194,11 +112,16 @@ def run_scene_sampling(
         spec.center[1] - spec.radii[1] - max(spec.left_width, spec.right_width),
         spec.center[1] + spec.radii[1] + max(spec.left_width, spec.right_width),
     ]
-    track_record = asdict(spec)
+    track_record = json_data(asdict(spec))
     scenes = []
-    children = np.random.SeedSequence(config.dataset.seed).spawn(settings["count"])
-    for index, sequence in enumerate(children):
+    guidance_indices = []
+    for local_index in range(settings["count"]):
+        index = start_index + local_index
+        sequence = np.random.SeedSequence(config.dataset.seed, spawn_key=(index,))
         rng = np.random.default_rng(sequence)
+        guidance_index = int(rng.choice(3, p=weights)) if guidance_weights is not None else None
+        if guidance_index is not None:
+            guidance_indices.append(guidance_index)
         on_centerline = centerline_endpoints or (
             centerline_fraction > 0 and rng.random() < centerline_fraction
         )
@@ -231,21 +154,29 @@ def run_scene_sampling(
             "radius": float(rng.uniform(radius_min, radius_max)),
         }
         initial_tangent = track.tangent(start_arc)
+        initial_velocity = (
+            (float(rng.uniform(*speed_range)) * initial_tangent).tolist()
+            if speed_range[1] > 0 else [0.0, 0.0]
+        )
         goal_tangent = track.tangent(goal_arc)
         bicycle = config.vehicle.kind == "bicycle"
         state = ([*start.tolist(), np.arctan2(initial_tangent[1], initial_tangent[0]),
                   0.0, 0.0] if bicycle else start.tolist())
         scenes.append({
-            "scene_id": f"scene-{index:04d}", "group_id": f"episode-{index:04d}",
+            "scene_id": f"scene-{index:06d}", "group_id": f"episode-{index:06d}",
             "map_id": "fixed-silverstone-v1" if spec.layout == "silverstone" else "fixed-ellipse-v3",
             "bounds": bounds, "track": track_record, "start_time": 0.0,
-            "initial_state": state, "initial_velocity": [0.0, 0.0],
+            "initial_state": state,
+            "initial_velocity": initial_velocity,
             "goal": goal.tolist(),
             "goal_heading": float(np.arctan2(goal_tangent[1], goal_tangent[0])) if bicycle else None,
-            "obstacles": [obstacle],
+            "obstacles": [] if guidance_index == 0 else [obstacle],
         })
-    return scenes, {
+    source = {
         "kind": "fixed_circuit", "settings": settings,
         "seed": config.dataset.seed,
         "rng": "numpy.SeedSequence child streams / PCG64",
     }
+    if guidance_weights is not None:
+        source["_guidance_indices"] = guidance_indices
+    return scenes, source

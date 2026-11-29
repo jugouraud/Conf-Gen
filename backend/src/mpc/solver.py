@@ -36,6 +36,7 @@ def solve_tracking(
     *,
     check_deadline: Callable[[], None],
     previous_control: np.ndarray | None = None,
+    additional_state_clearance: Callable[[np.ndarray], np.ndarray] | None = None,
 ) -> TrackingResult:
     """H controls; position stage/terminal cost plus input cost u'Ru.
 
@@ -55,6 +56,12 @@ def solve_tracking(
         raise ValueError("Invalid MPC state/reference dimensions")
     if len(obstacles) > 128:
         raise ValueError("Too many predicted obstacles")
+    extra_shape = None
+    if additional_state_clearance is not None:
+        initial_extra = np.asarray(additional_state_clearance(reference), dtype=float)
+        if initial_extra.ndim != 1 or not len(initial_extra) or not np.isfinite(initial_extra).all():
+            raise ValueError("Invalid additional state clearance")
+        extra_shape = initial_extra.shape
     shape = (horizon, dynamics.b.shape[1])
     if config.max_input_delta is not None:
         if previous_control is None:
@@ -90,6 +97,11 @@ def solve_tracking(
         if config.max_input_delta is not None:
             changes = np.diff(np.vstack((previous_control, commands)), axis=0)
             residuals.append(config.max_input_delta**2 - np.sum(changes**2, axis=1))
+        if additional_state_clearance is not None:
+            extra = np.asarray(additional_state_clearance(positions), dtype=float)
+            if extra.shape != extra_shape or not np.isfinite(extra).all():
+                raise ValueError("Additional state clearance changed shape or values")
+            residuals.append(extra)
         return np.concatenate(residuals)
 
     # The same reference-derived initialization is used across policies; no

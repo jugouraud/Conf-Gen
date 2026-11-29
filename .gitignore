@@ -9,6 +9,7 @@ coverage.xml
 htmlcov/
 /tests/logs/
 /.cache/
+/.agents.zip
 /.venv/
 /.tools/
 /archive/.cache/
@@ -39,6 +40,8 @@ htmlcov/
 !/backend/experiments/*/pipeline.py
 !/backend/experiments/*/*.py
 !/backend/experiments/*/config.toml
+!/backend/experiments/trajectory_flow/safe_training_200k.toml
+!/backend/experiments/trajectory_flow/challenging_paired_10k.toml
 !/backend/experiments/*/README.md
 !/backend/experiments/*/RESULTS.md
 !/backend/experiments/*/ANALYSIS.md

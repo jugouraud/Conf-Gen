@@ -1,5 +1,9 @@
 # Verified expert generation runs
 
+Historical record: the optimization generator and bicycle preset used for these
+runs have been removed. The commands below describe the original revision and
+are not current generation instructions.
+
 Run date: 2026-11-09. Windows 11, Intel Core i7-8550U (4 cores / 8 logical CPUs),
 Python 3.12.15, NumPy 2.5.4, SciPy 1.18.1. Two worker processes, one native thread
 each. These are small functional demonstrations, not a throughput benchmark or

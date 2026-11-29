@@ -1,5 +1,9 @@
 # Revised Silverstone nominal-only experiment
 
+Historical experiment plan: its old presets and combined runner have been
+removed. Use `training_data.py` and `safe_training_200k.toml` for current data
+generation.
+
 Base branch: `mpc_integration` at `86813daca3f2d02e89ed2cdee804ab2a209e2e38`.
 These changes respond to the existing three-phase result: 33.39% Phase 2 and
 45.65% Phase 3 open-loop collision rates, measured on *different* validation

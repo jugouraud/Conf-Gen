@@ -61,6 +61,12 @@ def test_mpc_speed_and_slew_limits_reject_invalid_previous_control():
     )
     assert np.linalg.norm(solution.controls[0]) <= 0.2 + 1e-6
     np.testing.assert_allclose(solution.states[1], solution.controls[0], atol=1e-9)
+    restricted = solve_tracking(
+        np.zeros(2), np.array([[0.0, 0.0], [1.0, 0.0]]),
+        (), tracking, check_deadline=lambda: None, previous_control=np.zeros(2),
+        additional_state_clearance=lambda states: 0.1 - states[:, 0],
+    )
+    assert np.max(restricted.states[:, 0]) <= 0.1 + tracking.tolerance
 
 
 def test_mpc_trajectory_shape_and_svg_reject_invalid_inputs():

@@ -14,7 +14,7 @@ from backend.src.expert.vehicle import Vehicle
 
 def _candidate(
     scene: Scene, guidance: Guidance, config: ExpertConfig, *, seed: int, guess: int
-) -> tuple[np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, dict]:
     if scene.track is None:
         raise ValueError("Procedural generation requires a fixed circuit")
     if config.vehicle.kind != "velocity_disc":
@@ -56,6 +56,7 @@ def _candidate(
         obstacles.append((relative, obstacle))
 
     candidates = []
+    vehicle = Vehicle(config.vehicle, planner.dt)
     widths = np.linspace(*planner.procedural_width_range, 3)
     amplitudes = np.r_[0.0, np.linspace(*planner.procedural_amplitude_range, 44)]
     for width in widths:
@@ -100,17 +101,25 @@ def _candidate(
                         safe = False
                         break
                 if safe:
-                    candidates.append((float(np.linalg.norm(segment, axis=1).sum()),
-                                       width, side, amplitude, positions.copy(), controls))
+                    if planner.procedural_first_feasible:
+                        states = vehicle.rollout(np.asarray(scene.initial_state), controls)
+                        validation = run_expert_validation(
+                            scene, guidance, config, states, controls, times,
+                            vehicle.output(states),
+                        )
+                        if validation["valid"]:
+                            return states, controls, validation
+                    else:
+                        candidates.append((float(np.linalg.norm(segment, axis=1).sum()),
+                                           width, side, amplitude, positions.copy(), controls))
     # Minimise travel length, not the old control-effort surrogate. Ties are stable.
-    vehicle = Vehicle(config.vehicle, planner.dt)
     for _, _, _, _, positions, controls in sorted(candidates, key=lambda entry: entry[:4]):
         states = vehicle.rollout(np.asarray(scene.initial_state), controls)
         validation = run_expert_validation(
             scene, guidance, config, states, controls, times, vehicle.output(states)
         )
         if validation["valid"]:
-            return states, controls
+            return states, controls, validation
     raise ValueError("No collision-free, dynamically feasible route in candidate family")
 
 
@@ -134,12 +143,9 @@ def run_expert_procedural(
         result.update(status="invalid_scene_or_guidance", validation={"valid": False, "reasons": reasons})
     else:
         try:
-            states, controls = _candidate(scene, guidance, config, seed=seed, guess=guess)
+            states, controls, validation = _candidate(scene, guidance, config, seed=seed, guess=guess)
             times = physical_times(scene, config)
             reference = Vehicle(config.vehicle, config.planner.dt).output(states)
-            validation = run_expert_validation(
-                scene, guidance, config, states, controls, times, reference
-            )
             valid = bool(validation["valid"])
             result.update(
                 status="validated" if valid else "validation_failed",

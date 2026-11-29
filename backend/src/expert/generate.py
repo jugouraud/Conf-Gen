@@ -1,10 +1,7 @@
-"""Bounded procedural jobs or subprocess optimization with atomic receipts."""
+"""Bounded procedural jobs with atomic receipts."""
 
 import json
 import os
-import subprocess
-import sys
-import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict
@@ -13,19 +10,20 @@ from pathlib import Path
 from backend.src.expert.config import ExpertConfig, Guidance
 from backend.src.expert.procedural import run_expert_procedural
 from backend.src.expert.scenes import Scene
-from backend.src.expert.storage import (
-    MAX_JSON_BYTES,
-    digest,
-    parse_json,
-    publish_record,
-    read_record,
-)
+from backend.src.expert.storage import digest, publish_record, read_record
 
 
 def attempt_job(
     manifest: dict, row: dict, guidance_index: int, guess: int, retry: int
 ) -> dict:
     config = ExpertConfig.from_record(manifest["config"])
+    if "guidance_index" in row and guidance_index != row["guidance_index"]:
+        raise ValueError("Attempt guidance differs from the frozen scenario assignment")
+    seed_dataset_id = manifest["dataset_id"]
+    for source in manifest.get("attempt_seed_sources", ()):
+        if source["start"] <= row["index"] < source["end"]:
+            seed_dataset_id = source["dataset_id"]
+            break
     identity = {
         "dataset_id": manifest["dataset_id"],
         "scene_index": row["index"],
@@ -33,7 +31,10 @@ def attempt_job(
         "guess": guess,
         "retry": retry,
     }
-    seed = int(digest(dict(identity, seed=config.dataset.seed))[:8], 16)
+    seed = int(
+        digest(dict(identity, dataset_id=seed_dataset_id, seed=config.dataset.seed))[:8],
+        16,
+    )
     return dict(
         identity,
         seed=seed,
@@ -58,65 +59,6 @@ def load_attempt(path: Path, job: dict) -> dict:
     return payload
 
 
-def execute_attempt(job: dict, *, timeout: float, threads: int) -> dict:
-    """A hard timeout kills the actual optimization process, not just its Future."""
-    started = time.perf_counter()
-    environment = dict(os.environ)
-    for name in (
-        "OMP_NUM_THREADS",
-        "OPENBLAS_NUM_THREADS",
-        "MKL_NUM_THREADS",
-        "NUMEXPR_NUM_THREADS",
-    ):
-        environment[name] = str(threads)
-    failure = {
-        "status": "worker_failure",
-        "solver_success": False,
-        "feasible": False,
-        "eligible": False,
-        "validation": None,
-        "states": None,
-        "controls": None,
-        "timestamps": None,
-        "y_ref_star": None,
-        "cost": None,
-    }
-    with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
-        try:
-            process = subprocess.run(
-                [sys.executable, "-m", "backend.src.expert.worker"],
-                input=json.dumps(job, allow_nan=False).encode(),
-                stdout=stdout,
-                stderr=stderr,
-                cwd=Path(__file__).resolve().parents[3],
-                env=environment,
-                timeout=timeout,
-                check=False,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-            stdout.seek(0)
-            if process.returncode:
-                result = dict(failure, worker_exit_code=process.returncode)
-            else:
-                result = parse_json(stdout.read(MAX_JSON_BYTES + 1))
-                if (
-                    not isinstance(result, dict)
-                    or not failure.keys() <= result.keys()
-                    or any(
-                        type(result[name]) is not bool
-                        for name in ("eligible", "feasible", "solver_success")
-                    )
-                    or not isinstance(result["status"], str)
-                ):
-                    raise ValueError("Invalid worker result contract")
-        except subprocess.TimeoutExpired:
-            result = dict(failure, status="worker_timeout")
-        except (ValueError, OSError):
-            result = dict(failure, status="worker_protocol_failure")
-    result["worker_seconds"] = time.perf_counter() - started
-    return result
-
-
 def execute_procedural_attempt(job: dict) -> dict:
     """Bounded in-process geometry avoids Python startup for every scene."""
     config = ExpertConfig.from_record(job["config"])
@@ -133,6 +75,8 @@ def run_expert_generation(
 ) -> list[dict]:
     """Caller owns dataset_lock across all stages. Resume never reruns committed attempts."""
     config = ExpertConfig.from_record(manifest["config"])
+    if config.planner.generation_method != "procedural" or config.planner.optimizer_fallback:
+        raise ValueError("Only procedural generation without optimizer fallback is supported")
     workers = config.execution.workers if workers is None else workers
     if (
         type(workers) is not int
@@ -165,17 +109,14 @@ def run_expert_generation(
         f"{workers} workers.",
         flush=True,
     )
-    candidate_count = (
-        config.planner.procedural_candidates
-        if config.planner.generation_method == "procedural"
-        else len(config.planner.initial_guess_offsets)
-    )
+    candidate_count = config.planner.procedural_candidates
     for retry in range(config.planner.retries + 1):
         jobs = []
         for row in manifest["scenes"]:
             if row["status"] != "ready":
                 continue
-            for guidance_index in range(len(config.guidance)):
+            for guidance_index in (range(len(config.guidance)) if "guidance_index" not in row
+                                   else (row["guidance_index"],)):
                 for guess in range(candidate_count):
                     key = (row["index"], guidance_index, guess)
                     if retry and previous[key]["result"]["eligible"]:
@@ -197,19 +138,10 @@ def run_expert_generation(
         )
         completed = 0
         report_every = max(1, total // 100)
-        # Numerical optimization retains a killable subprocess. Fixed geometry
-        # is bounded and runs in threads without per-attempt interpreter startup.
-        local = (config.planner.generation_method == "procedural"
-                 and not config.planner.optimizer_fallback)
-        execute = execute_procedural_attempt if local else execute_attempt
-        options = {} if local else {
-            "timeout": config.planner.solver_timeout + config.execution.startup_timeout,
-            "threads": config.execution.threads_per_worker,
-        }
         with ThreadPoolExecutor(max_workers=workers) as executor:
             # Only the coordinator commits receipts; completion order is irrelevant.
             pending = {
-                executor.submit(execute, job, **options): (key, job, path)
+                executor.submit(execute_procedural_attempt, job): (key, job, path)
                 for key, job, path in jobs
             }
             for future in as_completed(pending):

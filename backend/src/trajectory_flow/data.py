@@ -1,15 +1,20 @@
-"""Read expert-v1 training targets and hold out entire episode groups."""
+"""Read completed expert-v1 train splits and hold out entire scenario groups."""
 
-from collections import defaultdict
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import numpy as np
 
+from backend.src.common.storage import calculate_file_sha256
 from backend.src.control.contracts import Context
-from backend.src.expert.audit import read_jsonl
 from backend.src.expert.scenes import Scene
-from backend.src.expert.storage import MAX_EXPERT_TRAJECTORIES, read_record
+from backend.src.expert.storage import (
+    MAX_EXPERT_TRAJECTORIES,
+    MAX_JSON_BYTES,
+    parse_json,
+    read_record,
+)
+from backend.src.expert.track import TrackSpec
 from backend.src.mpc.geometry import Obstacle
 
 
@@ -17,9 +22,9 @@ from backend.src.mpc.geometry import Obstacle
 class FlowExample:
     context: Context
     guidance: str
-    target: np.ndarray  # (H+1,2), physical metres
+    target: np.ndarray  # (H+1, 2), physical metres
     group_id: str
-    track: dict | None = None  # Fixed track, or None for legacy rectangular scenes.
+    track: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -34,14 +39,29 @@ class PreparedTraining:
     horizon: int
     dt: float
     footprint_radius: float
-    replay_provenance: dict | None = None
 
 
-def example_from_target(row: dict, horizon: int, dt: float, dataset_id: str) -> FlowExample:
-    if row.get("schema") != "expert-target-v1" or row.get("split") != "train" or (
-        row.get("dataset_id") != dataset_id or row.get("usage") != "expert_training_target"
-    ) or row.get("validation", {}).get("valid") is not True:
-        raise ValueError("Not a validated training target in the selected dataset")
+@dataclass(frozen=True)
+class _CompactObstacle:
+    """Keep obstacle predictions numeric while preparing a large train split."""
+
+    centers: np.ndarray
+    radius: float
+
+    def __post_init__(self) -> None:
+        centers = np.array(self.centers, dtype=np.float32, copy=True)
+        centers.setflags(write=False)
+        object.__setattr__(self, "centers", centers)
+
+
+def context_from_target(
+    row: dict, horizon: int, dt: float, dataset_id: str
+) -> tuple[Context, np.ndarray, dict | None]:
+    """Build a validated inference context from any reserved expert target."""
+    if row.get("schema") != "expert-target-v1" or row.get("dataset_id") != dataset_id or (
+        row.get("validation", {}).get("valid") is not True
+    ):
+        raise ValueError("Not a validated expert target in the selected dataset")
     if row.get("vehicle", {}).get("kind") != "velocity_disc" or row["vehicle"]["output"] != "xy":
         raise ValueError("Only velocity-disc xy expert targets are supported")
     if row["planner"]["horizon"] != horizon or not np.isclose(row["planner"]["dt"], dt):
@@ -72,12 +92,47 @@ def example_from_target(row: dict, horizon: int, dt: float, dataset_id: str) -> 
         compatibility=f"velocity_disc-xy-H{horizon}-dt{dt:.8g}",
         features=(*scene.initial_velocity, *scene.bounds),
     )
-    # Retain each guidance label, but ensure its meaning is geometric.
+    return context, target, None if scene.track is None else asdict(scene.track)
+
+
+def example_from_target(row: dict, horizon: int, dt: float, dataset_id: str) -> FlowExample:
+    if row.get("split") != "train" or row.get("usage") != "expert_training_target":
+        raise ValueError("Not a validated training target in the selected dataset")
+    context, target, track = context_from_target(row, horizon, dt, dataset_id)
     guidance = row["guidance"]
     if set(guidance) != {"name", "side", "speed_scale", "obstacle_index"}:
         raise ValueError("Invalid geometric guidance schema")
-    return FlowExample(context, guidance["name"], target, scene.group_id,
-                       None if scene.track is None else asdict(scene.track))
+    return FlowExample(context, guidance["name"], target, row["group_id"], track)
+
+
+def _training_example_from_target(
+    row: dict, horizon: int, dt: float, canonical_track: dict | None
+) -> FlowExample:
+    observation = row["observation"]
+    obstacles = tuple(
+        _CompactObstacle(obstacle["centers"], obstacle["radius"])
+        for obstacle in observation["obstacles"]
+    )
+    if any(obstacle.centers.shape != (horizon + 1, 2) for obstacle in obstacles):
+        raise ValueError("Invalid fixed-circuit obstacle prediction shape")
+    context = Context(
+        episode=observation["group_id"],
+        k=0,
+        state=tuple(observation["initial_state"]),
+        goal=tuple(observation["goal"]),
+        obstacles=obstacles,
+        dt=dt,
+        horizon=horizon,
+        compatibility=f"velocity_disc-xy-H{horizon}-dt{dt:.8g}",
+        features=(*observation["initial_velocity"], *observation["bounds"]),
+    )
+    return FlowExample(
+        context,
+        row["guidance"]["name"],
+        np.asarray(row["y_ref_star"], dtype=np.float32),
+        row["group_id"],
+        canonical_track,
+    )
 
 
 def split_training_groups(
@@ -102,81 +157,119 @@ def split_training_groups(
     return fit, validation
 
 
-def _matched_guidance_rows(rows: list[dict], guidance: list[dict]) -> list[dict]:
-    """Use only scenes with all three validated labels, never fill missing targets."""
-    required = {"nominal": 0, "left": 1, "right": -1}
-    catalogue = {item["name"]: item for item in guidance}
-    if set(catalogue) != set(required) or any(
-        catalogue[name]["side"] != side for name, side in required.items()
-    ) or len({catalogue[name]["obstacle_index"] for name in required}) != 1 or (
-        len({catalogue[name]["speed_scale"] for name in required}) != 1
-    ):
-        raise ValueError("Matched training requires equal-speed nominal=0, left=+1, right=-1")
-    scene_labels: dict[str, set[str]] = defaultdict(set)
-    observations = {}
-    for row in rows:
-        scene_id, label = row["scene_id"], row["guidance"]["name"]
-        if label not in catalogue or row["guidance"] != catalogue[label]:
-            raise ValueError("Target guidance differs from frozen matched catalogue")
-        if scene_id in observations and row["observation"] != observations[scene_id]:
-            raise ValueError("Matched references have different scene observations")
-        observations[scene_id] = row["observation"]
-        if label in scene_labels[scene_id]:
-            raise ValueError("Duplicate guidance label for one matched scene")
-        scene_labels[scene_id].add(label)
-    complete = {scene_id for scene_id, labels in scene_labels.items()
-                if labels == set(required)}
-    if not complete:
-        raise ValueError("No complete validated nominal/left/right scenes")
-    return [row for row in rows if row["scene_id"] in complete]
-
-
 def run_training_preparation(
     dataset: Path, *, seed: int, validation_fraction: float,
-    require_matched_triplets: bool = False,
 ) -> PreparedTraining:
-    """Prepare *only* splits/train.jsonl for flow training.
+    """Stream one completed fused train split without loading its large manifest."""
+    if not (dataset / "status.json").is_file():
+        raise ValueError("Training requires a completed fused expert dataset")
+    summary_path = dataset / "summary.json"
+    status = read_record(dataset / "status.json")
+    summary = read_record(summary_path)
+    if (
+        status.get("state") != "complete"
+        or summary.get("status") != "complete"
+        or status.get("dataset_id") != summary.get("dataset_id")
+        or status.get("summary_sha256") != calculate_file_sha256(summary_path)
+    ):
+        raise ValueError("Training requires a completed, unchanged expert dataset")
+    manifest_sha256 = calculate_file_sha256(dataset / "frozen.json")
+    if summary.get("artifacts", {}).get("frozen.json") != manifest_sha256:
+        raise ValueError("Frozen expert manifest differs from the completed summary")
+    normalization_path = dataset / "normalization.json"
+    if summary["artifacts"].get("normalization.json") != calculate_file_sha256(normalization_path):
+        raise ValueError("Training normalization differs from the completed summary")
+    normalization = read_record(normalization_path)
+    if normalization.get("fit_split") != "train":
+        raise ValueError("Training normalization contains a different split")
+    expected = summary["metrics"]["split_targets"]["train"]
+    if type(expected) is not int or not 1 <= expected <= MAX_EXPERT_TRAJECTORIES:
+        raise ValueError("Invalid training target count")
+    if len(normalization["target_ids"]) != expected:
+        raise ValueError("Training normalization target count differs from summary")
 
-    Does not use raw reference/future_calibration/test labels for fitting, model
-    selection, normalization or loss diagnostics. Separate downstream calibration
-    partitions must be constructed after freezing this checkpoint.
-    """
-    from backend.src.common.storage import calculate_file_sha256
-
-    manifest = read_record(dataset / "frozen.json")
-    config = manifest["config"]
-    if config["vehicle"]["kind"] != "velocity_disc" or config["vehicle"]["output"] != "xy":
-        raise ValueError("Bicycle targets require a separate dynamics/tracker adapter")
-    horizon, dt = config["planner"]["horizon"], config["planner"]["dt"]
-    rows = read_jsonl(dataset / "splits" / "train.jsonl")
-    if not rows or len(rows) > MAX_EXPERT_TRAJECTORIES:
-        raise ValueError("Training partition is empty or too large")
-    if len({row["target_id"] for row in rows}) != len(rows):
-        raise ValueError("Duplicate expert targets")
-    # Validate *all* training targets before selection; incomplete scenes must
-    # not mask malformed or unsafe input records.
-    examples = [example_from_target(row, horizon, dt, manifest["dataset_id"]) for row in rows]
-    if require_matched_triplets:
-        selected = {row["target_id"] for row in _matched_guidance_rows(rows, config["guidance"])}
-        examples = [example for row, example in zip(rows, examples, strict=True)
-                    if row["target_id"] in selected]
+    examples: list[FlowExample] = []
+    target_ids: set[str] = set()
+    guidance: dict[str, dict] = {}
+    first_vehicle = first_planner = first_track = None
+    canonical_track = None
+    horizon = dt = footprint_radius = None
+    split_path = dataset / "splits" / "train.jsonl"
+    with split_path.open("rb") as stream:
+        while line := stream.readline(MAX_JSON_BYTES + 1):
+            if len(line) > MAX_JSON_BYTES or len(examples) >= expected:
+                raise ValueError("Training split exceeds its completed target count")
+            row = parse_json(line)
+            if not isinstance(row, dict) or (
+                row.get("schema") != "expert-target-v1"
+                or row.get("dataset_id") != summary["dataset_id"]
+                or row.get("split") != "train"
+                or row.get("usage") != "expert_training_target"
+                or row.get("validation", {}).get("valid") is not True
+            ):
+                raise ValueError("Training split contains a non-training or unsafe target")
+            target_id = row.get("target_id")
+            if not isinstance(target_id, str) or target_id in target_ids:
+                raise ValueError("Duplicate or invalid expert target ID")
+            target_ids.add(target_id)
+            observation = row["observation"]
+            if (
+                row["group_id"] != observation["group_id"]
+                or row["scene_id"] != observation["scene_id"]
+            ):
+                raise ValueError("Training target scene identity differs from observation")
+            vehicle, planner = row["vehicle"], row["planner"]
+            if first_vehicle is None:
+                if vehicle["kind"] != "velocity_disc" or vehicle["output"] != "xy":
+                    raise ValueError("Only velocity-disc xy targets can train this model")
+                first_vehicle, first_planner = vehicle, planner
+                horizon, dt = planner["horizon"], planner["dt"]
+                footprint_radius = vehicle["footprint_radius"]
+                first_track = observation.get("track")
+                canonical_track = None if first_track is None else asdict(TrackSpec(**first_track))
+            elif (
+                vehicle != first_vehicle or planner != first_planner
+                or observation.get("track") != first_track
+            ):
+                raise ValueError("Training split mixes vehicle, planner or track contracts")
+            label = row["guidance"]
+            if set(label) != {"name", "side", "speed_scale", "obstacle_index"}:
+                raise ValueError("Invalid guidance schema")
+            semantics = {
+                key: label[key] for key in ("side", "speed_scale", "obstacle_index")
+            }
+            if label["name"] in guidance and guidance[label["name"]] != semantics:
+                raise ValueError("Training guidance meaning changed within the split")
+            guidance[label["name"]] = semantics
+            target = np.asarray(row["y_ref_star"], dtype=np.float32)
+            if target.shape != (horizon + 1, 2) or not np.isfinite(target).all():
+                raise ValueError("Invalid training target shape or values")
+            fixed_predictions = all(
+                len(obstacle["centers"]) == horizon + 1
+                for obstacle in observation["obstacles"]
+            )
+            if not fixed_predictions and canonical_track is not None:
+                raise ValueError("Invalid fixed-circuit obstacle prediction shape")
+            examples.append(
+                _training_example_from_target(row, horizon, dt, canonical_track)
+                if fixed_predictions else
+                example_from_target(row, horizon, dt, summary["dataset_id"])
+            )
+            if len(examples) % 5000 == 0:
+                print(f"Prepared {len(examples):,}/{expected:,} training targets", flush=True)
+    if len(examples) != expected:
+        raise ValueError("Training split target count differs from completed summary")
+    if target_ids != set(normalization["target_ids"]) or {
+        row.group_id for row in examples
+    } != set(normalization["groups"]):
+        raise ValueError("Training target or scenario groups differ from frozen train ownership")
     fit, validation = split_training_groups(examples, seed, validation_fraction)
-    assigned = manifest["group_splits"]
-    if any(assigned[example.group_id] != "train" for example in examples):
-        raise ValueError("Expert calibration/test group leaked into training")
     fitted_guidance = {row.guidance for row in fit}
     if not {row.guidance for row in validation}.issubset(fitted_guidance):
         raise ValueError("Validation guidance has no fitted training examples")
-    guidance = {
-        g["name"]: {key: g[key] for key in ("side", "speed_scale", "obstacle_index")}
-        for g in config["guidance"] if g["name"] in fitted_guidance
-    }
-    if any(row.guidance not in guidance for row in examples):
-        raise ValueError("Unknown guidance in training set")
     return PreparedTraining(
-        fit, validation, guidance, manifest["dataset_id"],
-        calculate_file_sha256(dataset / "frozen.json"),
-        tuple(sorted({r.group_id for r in fit})),
-        tuple(sorted({r.group_id for r in validation})), horizon, dt,
-        config["vehicle"]["footprint_radius"],
+        fit, validation, guidance, summary["dataset_id"], manifest_sha256,
+        tuple(sorted({row.group_id for row in fit})),
+        tuple(sorted({row.group_id for row in validation})),
+        horizon, dt, footprint_radius,
     )

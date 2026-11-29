@@ -82,11 +82,12 @@ def run_dataset_validation(output: Path, *, mode: str = "complete") -> dict:
         if calculate_file_sha256(verified_path(output, name)) != checksum:
             raise ValueError("Dataset artifact checksum mismatch")
     attempts = {}
+    scenes_by_index = {row["index"]: row for row in manifest["scenes"]}
     for outcome in index["outcomes"]:
         path = verified_path(output, "attempts/" + outcome["attempt_id"] + ".json")
         record = read_record(path)["payload"]
         job = record["job"]
-        row = manifest["scenes"][job["scene_index"]]
+        row = scenes_by_index[job["scene_index"]]
         expected = attempt_job(
             manifest, row, job["guidance_index"], job["guess"], job["retry"]
         )

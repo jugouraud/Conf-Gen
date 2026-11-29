@@ -42,7 +42,8 @@ def run_dataset_summary(
     ]
     worker_times = [row["result"]["worker_seconds"] for row in attempts]
     ready = sum(row["status"] == "ready" for row in manifest["scenes"])
-    pairs = ready * len(manifest["config"]["guidance"])
+    pairs = sum(1 if "guidance_index" in row else len(manifest["config"]["guidance"])
+                for row in manifest["scenes"] if row["status"] == "ready")
     successful = sum(row["result"]["eligible"] for row in attempts)
     metrics = {
         "scenes": len(manifest["scenes"]),

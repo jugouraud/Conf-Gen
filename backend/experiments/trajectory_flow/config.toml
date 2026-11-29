@@ -1,5 +1,4 @@
-# Train on generated expert splits/train.jsonl (velocity_disc, xy, H=96).
-# Research demonstration defaults; increase independent scenes before evaluation.
+# Train on the completed safe-training-200k train split (velocity_disc, xy, H=96).
 [model]
 horizon = 96
 dt = 0.4
@@ -8,7 +7,7 @@ depth = 4
 context_width = 64
 knots = 48
 
-# Must exactly match the fixed track in expert_training.toml.
+# Must exactly match the fixed track in safe_training_200k.toml.
 [model.track]
 layout = "silverstone"
 center = [0.0, 0.0]
@@ -34,8 +33,8 @@ focus_weight = 10
 clearance_weight = 2
 focus_sigma_m = 0.5
 clearance_margin_m = 0.12
-require_matched_triplets = false
 
 [evaluation]
 solver = "heun"
 steps = 32
+max_examples = 512

@@ -14,7 +14,12 @@ from backend.src.common.storage import calculate_file_sha256
 from backend.src.expert.audit import read_jsonl
 from backend.src.expert.config import Guidance
 from backend.src.expert.scenes import Scene
-from backend.src.expert.storage import MAX_EXPERT_TRAJECTORIES, MAX_JSON_BYTES, parse_json, read_record
+from backend.src.expert.storage import (
+    MAX_EXPERT_TRAJECTORIES,
+    MAX_JSON_BYTES,
+    parse_json,
+    read_record,
+)
 from backend.src.expert.track import TrackSpec, track_for
 
 if TYPE_CHECKING:
@@ -28,25 +33,69 @@ PAGE_SIZE = 100
 
 
 @dataclass(frozen=True)
-class ExpertCatalogPager:
+class PagerSource:
     directory: Path
+    count: int
+    dataset_id: str
+
+
+@dataclass(frozen=True)
+class ExpertCatalogPager:
+    sources: tuple[PagerSource, ...]
     split: str
-    offsets: tuple[int, ...]
+
+    @property
+    def total_targets(self) -> int:
+        return sum(source.count for source in self.sources)
 
     @property
     def pages(self) -> int:
-        return (len(self.offsets) + PAGE_SIZE - 1) // PAGE_SIZE
+        return (self.total_targets + PAGE_SIZE - 1) // PAGE_SIZE
 
     def load(self, page: int) -> "ExpertCatalog":
         if type(page) is not int or not 0 <= page < self.pages:
             raise ValueError("Invalid catalog page")
         start = page * PAGE_SIZE
-        rows = []
-        with (self.directory / "splits" / f"{self.split}.jsonl").open("rb") as stream:
-            for offset in self.offsets[start:start + PAGE_SIZE]:
-                stream.seek(offset)
-                rows.append(parse_json(stream.readline(MAX_JSON_BYTES + 1)))
-        return _catalog_from_rows(rows, self.split)
+        stop = min(start + PAGE_SIZE, self.total_targets)
+        rows, dataset_ids, cursor = [], set(), 0
+        for source in self.sources:
+            source_start, cursor = cursor, cursor + source.count
+            local_start = max(0, start - source_start)
+            local_stop = min(source.count, stop - source_start)
+            if local_start >= local_stop:
+                continue
+            dataset_ids.add(source.dataset_id)
+            with (source.directory / "splits" / f"{self.split}.jsonl").open("rb") as stream:
+                for line_number, line in enumerate(stream):
+                    if line_number >= local_stop:
+                        break
+                    if line_number >= local_start:
+                        if len(line) > MAX_JSON_BYTES:
+                            raise ValueError("Expert target exceeds the JSON size limit")
+                        rows.append(parse_json(line))
+        return _catalog_from_rows(rows, self.split, expected_dataset_ids=dataset_ids)
+
+
+def _pager_source(directory: Path, split: str) -> PagerSource:
+    summary_path = directory / "summary.json"
+    if summary_path.is_file():
+        summary = read_record(summary_path)
+        count = int(summary.get("metrics", {}).get("split_targets", {}).get(split, 0))
+        dataset_id = summary.get("dataset_id")
+        if count > 0 and isinstance(dataset_id, str):
+            return PagerSource(directory, count, dataset_id)
+    path = directory / "splits" / f"{split}.jsonl"
+    count, dataset_id = 0, None
+    with path.open("rb") as stream:
+        for line in stream:
+            if len(line) > MAX_JSON_BYTES:
+                raise ValueError("Expert target exceeds the JSON size limit")
+            count += 1
+            if dataset_id is None:
+                dataset_id = parse_json(line).get("dataset_id")
+    if count == 0 or not isinstance(dataset_id, str):
+        raise ValueError(f"No validated trajectories in {split} split")
+    return PagerSource(directory, count, dataset_id)
 
 
 @dataclass(frozen=True)
@@ -70,35 +119,35 @@ class ExpertCatalog:
 
 
 def open_expert_catalog_pager(directory: Path, split: str) -> ExpertCatalogPager:
-    """Index byte offsets only; trajectory JSON is parsed page-by-page on demand."""
+    """Index bounded shard summaries; target JSON is parsed page-by-page on demand."""
     if split not in SPLITS:
         raise ValueError("Unknown dataset split")
-    path = directory / "splits" / f"{split}.jsonl"
-    offsets = []
-    with path.open("rb") as stream:
-        while True:
-            offset = stream.tell()
-            line = stream.readline(MAX_JSON_BYTES + 1)
-            if not line:
-                break
-            if len(line) > MAX_JSON_BYTES:
-                raise ValueError("Expert target exceeds the JSON size limit")
-            offsets.append(offset)
-            if len(offsets) > MAX_CATALOG_PATHS:
-                raise ValueError("Invalid split catalog")
-    if not offsets:
+    if (directory / "splits" / f"{split}.jsonl").is_file():
+        sources = (directory,)
+    else:
+        sources = tuple(
+            child for child in sorted(directory.glob("batch-*"))
+            if (child / "splits" / f"{split}.jsonl").is_file()
+        )
+    if not sources:
         raise ValueError(f"No validated trajectories in {split} split")
-    return ExpertCatalogPager(directory, split, tuple(offsets))
+    pager_sources = tuple(_pager_source(source, split) for source in sources)
+    if sum(source.count for source in pager_sources) > MAX_CATALOG_PATHS:
+        raise ValueError("Invalid split catalog")
+    return ExpertCatalogPager(pager_sources, split)
 
 
-def _catalog_from_rows(rows: list[dict], split: str) -> ExpertCatalog:
+def _catalog_from_rows(
+    rows: list[dict], split: str, *, expected_dataset_ids: set[str] | None = None
+) -> ExpertCatalog:
     first = rows[0]
+    dataset_ids = expected_dataset_ids or {first.get("dataset_id")}
     vehicle, planner = first["vehicle"], first["planner"]
     paths = []
     for target in rows:
         target_id = target.get("target_id")
         if (target.get("schema") != "expert-target-v1" or target.get("split") != split
-                or target.get("dataset_id") != first.get("dataset_id")
+                or target.get("dataset_id") not in dataset_ids
                 or not isinstance(target_id, str)
                 or not re.fullmatch(r"s\d{4,5}-g\d+-i\d+-r\d+", target_id)
                 or target.get("validation", {}).get("valid") is not True):
@@ -202,7 +251,13 @@ def load_prediction_model(
 
     model = load_flow_checkpoint(checkpoint, expected_sha256=expected_sha256)
     metadata = read_record(checkpoint / "metadata.json")
-    if metadata.get("dataset_id") != catalog.dataset_id:
+    compatible_dataset_ids = {metadata.get("dataset_id")}
+    compatible_dataset_ids.update(
+        entry.get("dataset_id")
+        for entry in metadata.get("dataset_provenance", [])
+        if isinstance(entry, dict) and isinstance(entry.get("dataset_id"), str)
+    )
+    if catalog.dataset_id not in compatible_dataset_ids:
         raise ValueError("Checkpoint was trained on a different expert dataset")
     if (model.architecture.horizon, model.architecture.dt) != (catalog.horizon, catalog.dt):
         raise ValueError("Checkpoint horizon/dt differs from the expert dataset")
@@ -350,35 +405,45 @@ def main(argv: list[str] | None = None) -> int:
     pager = open_expert_catalog_pager(args.dataset, args.split)
     if not 1 <= args.page <= pager.pages:
         parser.error(f"--page must be in 1..{pager.pages}")
-    catalog = pager.load(args.page - 1)
-    model = (load_prediction_model(args.checkpoint, args.sha256, catalog)
-             if args.checkpoint is not None else None)
 
     @ui.page("/")
     def page() -> None:
         ui.query("body").style("background:#0a1423;color:#f0f6fc")
+        catalog: ExpertCatalog | None = None
+        model: TrajectoryFlowModel | None = None
+        page_generation = 0
         chosen_experts = {0}
         chosen_predictions: set[int] = set()
         predictions: dict[int, np.ndarray] = {}
         pending: set[int] = set()
+        focus_index = 0
+        initial_load_started = False
         with ui.column().classes("w-full max-w-screen-xl mx-auto p-5 gap-3"):
-            ui.label(f"{catalog.track.layout.upper()} / TRAJECTORY EXPLORER").classes(
+            ui.label("FIXED TRACK / TRAJECTORY EXPLORER").classes(
                 "text-2xl font-bold tracking-wider text-sky-200")
             ui.label("Fixed track · varying obstacles · solid: expert y_ref* · "
                      "dashed: predicted y_ref").classes("text-slate-400")
             with ui.card().classes("w-full max-w-3xl self-center").style("background:#142337"):
-                drawing = ui.html(render_expert_svg(catalog, (0,)), sanitize=False).classes("w-full")
+                drawing = ui.html(
+                    '<div class="p-8 text-center text-slate-300">Loading trajectory page…</div>',
+                    sanitize=False,
+                ).classes("w-full")
                 ui.label("Green: start · White: goal · Orange: obstacles; "
                          "colored rings link paths").classes("text-xs text-slate-300")
             with ui.card().classes("w-full").style("background:#142337"):
-                ui.label(f"Dataset {catalog.dataset_id[:12]} · {catalog.split} · "
-                         f"{len(catalog.paths)} validated expert targets").classes("text-sm text-slate-300")
+                page_selector = ui.select(
+                    {index: f"Page {index} / {pager.pages}"
+                     for index in range(1, pager.pages + 1)},
+                    label="Trajectory page", value=args.page,
+                ).classes("w-64")
+                page_summary = ui.label(
+                    f"{pager.pages} lazy pages · {pager.total_targets} validated targets"
+                ).classes("text-sm text-slate-300")
                 details = ui.label("").classes("text-sm text-sky-200")
                 selection = ui.label("").classes("text-xs text-slate-400")
-                status = ui.label(
-                    "Supply --checkpoint and --sha256 to enable predictions."
-                    if model is None else "Predictions are sampled on first selection (Heun/32, seed 42)."
-                ).classes("text-xs text-amber-200")
+                status = ui.label("Opening the visualizer; loading the selected 100-path page…").classes(
+                    "text-xs text-amber-200"
+                )
                 ui.label("Predictions are raw model references, not validated safe paths or MPC rollouts.")\
                     .classes("text-xs text-slate-400")
                 ui.label("Select trajectories to overlay").classes("text-sm font-medium text-slate-200")
@@ -386,6 +451,8 @@ def main(argv: list[str] | None = None) -> int:
                     trajectory_rows = ui.column().classes("w-full gap-1")
 
         def draw() -> None:
+            if catalog is None:
+                return
             index = focus_index
             entry = catalog.paths[index]
             visible = {i: predictions[i] for i in chosen_predictions if i in predictions}
@@ -403,8 +470,44 @@ def main(argv: list[str] | None = None) -> int:
             selection.set_text(f"{len(chosen_experts)} expert + "
                                f"{len(chosen_predictions)} predicted checked")
 
+        def render_catalog_page() -> None:
+            if catalog is None:
+                return
+            trajectory_rows.clear()
+            with trajectory_rows:
+                for index, entry in enumerate(catalog.paths):
+                    with ui.row().classes(
+                        "w-full items-center gap-3 rounded px-2 py-1 hover:bg-slate-700"
+                    ):
+                        ui.label(
+                            f"{index + 1:>3} · {entry.scene.scene_id} · {entry.guidance.name}"
+                        ).classes("grow text-xs text-slate-300")
+                        expert = ui.checkbox("Expert", value=index == 0).props("dense")
+                        expert.on_value_change(
+                            lambda _, index=index, checkbox=expert: toggle_expert(
+                                index, checkbox
+                            )
+                        )
+                        predicted = ui.checkbox("Predicted", value=False).props("dense")
+                        if model is None:
+                            predicted.disable()
+                        else:
+                            async def on_prediction_change(
+                                _, index=index, checkbox=predicted
+                            ) -> None:
+                                await toggle_prediction(index, checkbox)
+
+                            predicted.on_value_change(on_prediction_change)
+            page_summary.set_text(
+                f"Dataset {catalog.dataset_id[:12]} · {catalog.split} · "
+                f"{len(catalog.paths)} validated expert targets on this page"
+            )
+            draw()
+
         def toggle_expert(index: int, checkbox) -> None:
             nonlocal focus_index
+            if catalog is None:
+                return
             focus_index = index
             if checkbox.value:
                 if len(chosen_experts) + len(chosen_predictions) >= MAX_OVERLAYS:
@@ -418,9 +521,11 @@ def main(argv: list[str] | None = None) -> int:
 
         async def toggle_prediction(index: int, checkbox) -> None:
             nonlocal focus_index
-            focus_index = index
-            if model is None:
+            generation = page_generation
+            catalog_at_start = catalog
+            if catalog_at_start is None or model is None:
                 return
+            focus_index = index
             if not checkbox.value:
                 chosen_predictions.discard(index)
                 draw()
@@ -440,39 +545,98 @@ def main(argv: list[str] | None = None) -> int:
                 return
             pending.add(index)
             checkbox.disable()
-            status.set_text(f"Sampling predicted path for {catalog.paths[index].scene.scene_id}...")
+            status.set_text(
+                f"Sampling predicted path for {catalog_at_start.paths[index].scene.scene_id}..."
+            )
             try:
-                points = await run.io_bound(sample_predicted_path, model, catalog, index)
+                points = await run.io_bound(sample_predicted_path, model, catalog_at_start, index)
+                if generation != page_generation:
+                    return
                 predictions[index] = points
                 status.set_text("Prediction sampled from the frozen vector field.")
             except (ValueError, RuntimeError, OSError) as error:
+                if generation != page_generation:
+                    return
                 chosen_predictions.discard(index)
                 status.set_text(f"Prediction failed: {str(error)[:160]}")
                 checkbox.set_value(False)
             finally:
-                pending.remove(index)
+                pending.discard(index)
                 checkbox.enable()
-                draw()
+                if generation == page_generation:
+                    draw()
 
-        focus_index = 0
-        with trajectory_rows:
-            for index, entry in enumerate(catalog.paths):
-                with ui.row().classes("w-full items-center gap-3 rounded px-2 py-1 hover:bg-slate-700"):
-                    ui.label(f"{index + 1:>3} · {entry.scene.scene_id} · {entry.guidance.name}") \
-                        .classes("grow text-xs text-slate-300")
-                    expert = ui.checkbox("Expert", value=index == 0).props("dense")
-                    expert.on_value_change(
-                        lambda _, index=index, checkbox=expert: toggle_expert(index, checkbox)
+        async def load_page(page_number: int) -> None:
+            nonlocal catalog, model, page_generation, focus_index
+            page_generation += 1
+            generation = page_generation
+            page_selector.disable()
+            status.set_text(
+                f"Loading reference trajectories {((page_number - 1) * PAGE_SIZE) + 1}–"
+                f"{min(page_number * PAGE_SIZE, pager.total_targets)}..."
+            )
+            chosen_experts.clear()
+            chosen_experts.add(0)
+            chosen_predictions.clear()
+            predictions.clear()
+            pending.clear()
+            focus_index = 0
+            drawing.set_content(
+                '<div class="p-8 text-center text-slate-300">Loading trajectory page…</div>'
+            )
+            details.set_text("")
+            selection.set_text("")
+            try:
+                loaded = await run.io_bound(pager.load, page_number - 1)
+                if generation != page_generation:
+                    return
+                catalog = loaded
+                render_catalog_page()
+                status.set_text(
+                    "Reference page loaded; loading the verified model…"
+                    if args.checkpoint is not None
+                    else "Reference page loaded. Supply a checkpoint to enable predictions."
+                )
+                if model is None and args.checkpoint is not None:
+                    model = await run.io_bound(
+                        load_prediction_model, args.checkpoint, args.sha256, catalog
                     )
-                    predicted = ui.checkbox("Predicted", value=False).props("dense")
-                    if model is None:
-                        predicted.disable()
-                    else:
-                        async def on_prediction_change(_, index=index, checkbox=predicted) -> None:
-                            await toggle_prediction(index, checkbox)
+                    if generation != page_generation:
+                        return
+                    render_catalog_page()
+                    status.set_text(
+                        "Model ready; predicted trajectories load on selection (Heun/32, seed 42)."
+                    )
+                elif model is not None:
+                    status.set_text(
+                        "Reference page loaded; predicted trajectories load on selection "
+                        "(Heun/32, seed 42)."
+                    )
+            except (ValueError, OSError, RuntimeError) as error:
+                if generation == page_generation:
+                    catalog = None
+                    status.set_text(f"Page load failed: {str(error)[:160]}")
+                    drawing.set_content(
+                        '<div class="p-8 text-center text-red-300">Unable to load this page.</div>'
+                    )
+            finally:
+                if generation == page_generation:
+                    page_selector.enable()
 
-                        predicted.on_value_change(on_prediction_change)
-        draw()
+        async def on_page_change(_) -> None:
+            value = page_selector.value
+            if value is not None:
+                await load_page(int(value))
+
+        async def load_initial_page() -> None:
+            nonlocal initial_load_started
+            if initial_load_started:
+                return
+            initial_load_started = True
+            await load_page(args.page)
+
+        page_selector.on_value_change(on_page_change)
+        ui.context.client.on_connect(load_initial_page)
 
     ui.run(host="127.0.0.1", port=args.port, title="Expert and predicted trajectory browser",
            reload=False, show=False)

@@ -13,15 +13,21 @@ class SplineRepresentation:
     """Latent [start_xy, goal_xy, interior_xy_spline_coefficients].
 
     The first four coordinates are fixed context data, not random variables.
-    Cubic-spline residuals are measured from the forward track d* reference, or
-    straight endpoint interpolation for legacy rectangular scenes.
+    Cubic-spline residuals are measured from the selected fixed-track reference,
+    or straight endpoint interpolation for legacy rectangular scenes.
     Output is always (H+1,2) in metres; the internal spline uses no extrapolation.
     """
 
-    def __init__(self, horizon: int, knots: int, track: dict | None) -> None:
+    def __init__(
+        self, horizon: int, knots: int, track: dict | None,
+        track_baseline: str = "dstar",
+    ) -> None:
+        if not isinstance(track_baseline, str) or track_baseline not in {"dstar", "centerline"}:
+            raise ValueError("Track baseline must be dstar or centerline")
         self.horizon = horizon
         self.knots = min(knots, horizon - 1)
         self.track = None if track is None else track_for(TrackSpec(**track))
+        self.track_baseline = track_baseline
         phase = np.linspace(0.0, 1.0, horizon + 1)
         nodes = np.linspace(0.0, 1.0, self.knots + 2)
         identity = np.eye(self.knots + 2)
@@ -36,6 +42,8 @@ class SplineRepresentation:
     def _baseline(self, start: np.ndarray, goal: np.ndarray) -> np.ndarray:
         if self.track is None:
             path = start + self.progress[:, None] * (goal - start)
+        elif self.track_baseline == "centerline":
+            path = self.track.centerline_reference(start, goal, self.progress)
         else:
             path = self.track.reference(start, goal, self.progress)
         path[0], path[-1] = start, goal

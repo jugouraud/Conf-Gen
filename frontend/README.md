@@ -1,5 +1,27 @@
 # Local NiceGUI trajectory explorer
 
+## First 100 challenging valid/failed pairs
+
+The read-only paired browser works while `.cache/challenging-paired-10k` is still
+being generated. It loads the first 100 pairs from completed, checksum-verified
+batches, then shows one scene at a time with the valid path as a solid green
+line and the failed path as a dashed pink line. The labels and clearances come
+from the saved generator output. A dashed orange ring shows obstacle radius plus
+vehicle footprint and required clearance; the browser does not sample or repair
+paths.
+
+From the repository root in WSL, run:
+
+```bash
+UV_PROJECT_ENVIRONMENT=/home/julien/.cache/thesis-safe-training-venv \
+uv run --python 3.12 --with-requirements frontend/requirements.txt \
+  python -m frontend.paired_browser --dataset .cache/challenging-paired-10k
+```
+
+Open <http://127.0.0.1:8082>. If fewer than 100 pairs have been committed,
+the command reports the shortfall and can be rerun once another batch finishes.
+This selected development set does not estimate the nominal failure rate.
+
 This frontend visualizes the **existing frozen trajectory-flow model**, not a
 new or randomly initialized model. It reads only the ready scene observations
 from an expert dataset's `frozen.json`, not expert solution labels. The current
@@ -70,13 +92,17 @@ uv run --with-requirements frontend/requirements.txt python -m frontend.expert_b
   --checkpoint .cache/trained-flow --sha256 YOUR_TRUSTED_WEIGHTS_SHA256
 ```
 
-`--checkpoint` and `--sha256` must be provided together. The browser verifies
-checkpoint weights/source fingerprints with the existing loader and refuses a
-checkpoint with a different dataset ID, horizon, timestep or guidance semantics.
+`--checkpoint` and `--sha256` must be provided together. The browser opens its
+visual shell first, then loads only the selected page of 100 reference
+trajectories. With a checkpoint, the verified model loads after that page is
+visible; predicted paths remain sampled on demand (Heun, 32 steps, noise seed
+42) and cached per browser page, not precomputed for all 100 paths. Use the
+page selector to load another 100-path page; stale page loads are discarded.
 Without a checkpoint, ground-truth browsing remains available and the predicted
-checkbox is disabled. The frozen model is loaded once; predictions are sampled
-on demand (Heun, 32 steps, noise seed 42) and cached per browser page, not
-precomputed for all trajectories. It never substitutes labels for samples.
+checkbox is disabled. The browser verifies checkpoint weights/source
+fingerprints with the existing loader and refuses a checkpoint with a different
+dataset ID, horizon, timestep or guidance semantics. It never substitutes
+labels for samples.
 
 The ellipse stays at a **constant scale**; obstacle positions differ per scene.
 Use the scrollable trajectory list to check each expert and, when available,
@@ -130,3 +156,56 @@ uv run pytest tests/integration/test_trajectory_tracking_mpc.py -q
 uv run ruff check backend/src/mpc backend/experiments/trajectory_flow/track.py \
   frontend/mpc_browser.py tests/integration/test_trajectory_tracking_mpc.py
 ```
+
+## Live circuit demonstration
+
+Run the cached arbitrary-endpoint checkpoint with its matching cap-05 joint
+detection pilot bank (5,000 reference, 1,000 calibration, 4,000 evaluation groups):
+
+```bash
+uv run --with-requirements frontend/requirements.txt python -m frontend.live_demo \
+  --checkpoint .cache/trained-short-dstar-200k-arbitrary-1k-cached \
+  --detector .cache/short-dstar-200k-arbitrary-cached-joint-detection-cap05
+```
+
+The detector directory is a completed local artifact with 5,000 safe and
+4,046 collision-verified unsafe references. To reproduce it from the cached
+checkpoint's source shards, run:
+
+```bash
+uv run python -m backend.experiments.trajectory_flow.short_dstar_safe_similarity_pilot \
+  --dataset .cache/short-dstar-200k-arbitrary-1k-shards \
+  --checkpoint .cache/trained-short-dstar-200k-arbitrary-1k-cached \
+  --output .cache/short-dstar-200k-arbitrary-cached-joint-detection-cap05-rebuild \
+  --bank-groups 5000 --calibration-groups 1000 --evaluation-groups 4000 \
+  --shards 200 --unsafe-fpr-cap 0.05
+```
+
+The pilot requires a new output directory. Point `--detector` at the rebuilt
+directory to use that copy; the completed default artifact is read-only for
+the live demo.
+
+Open <http://127.0.0.1:8083>. Drag an orange obstacle marker on the circuit
+and release it on the road to move it; an off-road drop restores its prior
+position. The labeled distance and lateral controls provide a keyboard
+alternative. Use **Add** and **Remove** to change the obstacle set. **Step**
+executes one 0.4-second velocity-disc command; **Play** repeats the same full
+loop, **Pause** stops automatic steps, and **Reset** restarts the car. The cyan
+arc shows the sensor reach. At each step, the simulator senses
+obstacles up to 8 m ahead along the circuit, samples a fresh trajectory from
+the frozen model with only those obstacles in context, scores the generated
+trajectory against the verified safe and unsafe reference banks, and modifies
+the final diffusion stages toward a nearby safe-bank trajectory only when the
+detector flags it. Tracking MPC uses the previous input and applies only the
+first command. It follows the model's spatial route at 0.6 m/s target speed,
+retrying shorter, slower prediction windows if a candidate leaves the circuit.
+Geometric or MPC release failure stops the car.
+
+Every diffusion modification triggers the notification “a trajectory has been
+modified” and appears in the **Repairs** tab as an original/repaired overlay.
+The detector was calibrated on one-obstacle expert and blind paths. Scores for
+model-generated originals and multiple obstacles are exploratory; the UI does
+not imply calibrated closed-loop safety.
+
+Check with `uv run pytest tests/unit/test_live_demo.py -q` and
+`uv run ruff check frontend/live_demo.py tests/unit/test_live_demo.py`.

@@ -1,16 +1,21 @@
 # Expert dataset schema v1
 
-Producer: `backend.src.expert.pipeline.run_expert_pipeline`. Consumers: offline
-conditional planner training and research evaluation. These records contain
+Producers: `backend.src.expert.pipeline.run_expert_pipeline` and the fused-shard
+writer `backend.src.expert.fusion.fuse_expert_datasets`. Consumers: offline
+trajectory-flow training and research evaluation. These records contain
 expert labels, not diffusion outputs or conformal calibration scores. Version
 changes that alter shapes, timing, models or field meaning need a new schema;
 v1 readers reject unknown input fields and unsupported schema versions.
+The [trajectory-flow format guide](trajectory-flow-data-formats.md) maps these
+records to the current safe-training and detector pipelines.
 
 All files use UTF-8 JSON or JSONL, finite numeric values and no executable
 serialization. Duplicate JSON keys, NaN/Infinity and nesting over 32 are rejected.
-Input documents/individual records are limited to 16 MiB; combined JSONL exports
-to 64 MiB and 10,000 rows; TOML configs to 128 KiB. Use multiple independently
-managed datasets for larger workloads. No untrusted pickle or model loading occurs.
+The current expert writer bounds a dataset to 200,000 attempts, an individual
+record to 8 GiB, and a JSONL export to 8 GiB; individual consumers may impose
+tighter limits. TOML configs are limited to 128 KiB. Large training runs use
+resumable shards and a separately completed fused dataset. The expert data
+format uses no executable pickle or model object.
 
 ## Supplied scene document
 
@@ -70,7 +75,8 @@ configured root seed. Attempt IDs like `s0000-g0-i0-r0` are generated internally
 user scene/group IDs never form output paths.
 
 Atomic publication owns one file at a time. `status.json` grants completion only
-after export, normalization and dataset validation. Failed/interrupted work never
+after export, normalization and summary publication. A separate full dataset
+audit remains available. Failed/interrupted work never
 exposes a successful final marker. A process crash before a receipt commit may
 repeat that attempt. Committed receipts cannot be overwritten on resume, and
 changed source/config/scenes or corrupted completed artifacts are rejected.
@@ -81,28 +87,26 @@ changed source/config/scenes or corrupted completed artifacts are rejected.
 expanded config, unchanged raw observation, guidance, split/group, deterministic
 seed and all indices. Result contains:
 
-- `status`, `solver_success`, `feasible`, `eligible`: independent notions of solver
-  convergence, physical validation and export eligibility.
+- `status`, `solver_success`, `feasible`, `eligible`: procedural candidate outcome,
+  physical validation and export eligibility. The retained `solver_success`
+  field is true for a validated procedural candidate; no numerical optimizer
+  runs in the current pipeline.
 - `states`, `controls`, `timestamps`, `y_ref_star`, `cost`, `validation`: final
   numerical candidate and independent checks when available; null otherwise.
-- `solver_code`, `iterations`, `runtime_seconds` when the numerical solver ran;
-  `worker_seconds` includes subprocess startup and shutdown. Hard-killed workers
-  have no invented solver runtime or trajectory.
+- `runtime_seconds` and `worker_seconds` record candidate execution time. The
+  current in-process procedural worker sets both to the same measured duration.
 
-Statuses include `validated`, `validation_failed`, `solver_not_converged`,
-`invalid_scene_or_guidance`, `solver_timeout`, `numerical_or_solver_failure`,
-`worker_timeout`, `worker_failure`, `worker_protocol_failure`. A feasible candidate
-is eligible only if convergence is required and obtained, or if the explicit
-`require_convergence=false` policy permits it. Timeout candidates are never
-eligible. All actual retry attempts receive separate receipts. Initial rejection
-is a scene outcome and creates no optimizer attempt.
+Current procedural statuses include `validated`, `validation_failed`,
+`invalid_scene_or_guidance`, and `candidate_rejected`. Only independently
+validated candidates are eligible. All actual retry attempts receive separate
+receipts. Initial rejection is a scene outcome and creates no candidate attempt.
 
 Export independently checks candidates again and selects the minimum computed
 expert objective among eligible guesses/retries for each scene-guidance pair.
-Attempt ID breaks exact cost ties. Other valid guesses remain in the manifest.
+Attempt ID breaks exact cost ties. Other valid guesses remain in receipts.
 Similar alternative guidance outputs are marked `duplicate_maneuver`; they are
-not saved twice as training targets. A failed solver is not a proof that its
-scene is infeasible.
+not saved twice as training targets. Failure to find a candidate in the
+sampled procedural family is not proof that a scene is infeasible.
 
 ## Target contract
 
@@ -151,7 +155,7 @@ silently flatten or pad them into an unspecified model input.
 | --- | --- |
 | `run_scene_sampling` (experiment) | Config or supplied JSON → raw scene rows + sampling provenance |
 | `run_expert_preparation` | Config + rows → frozen manifest; rejects conflicting identity or inadequate group count |
-| `run_expert_optimization` | One immutable scene/guidance/config/seed → solver result; no filesystem writes |
+| `run_expert_procedural` | One immutable scene/guidance/config/seed → candidate and validation result; no filesystem writes |
 | `run_expert_validation` | Scene/guidance/config + numeric arrays → independent validation record; no writes |
 | `run_expert_generation` | Frozen manifest → bounded worker attempt receipts; coordinator owns commits |
 | `run_expert_export` | Frozen manifest + attempts → validated distinct targets and index |
@@ -160,8 +164,8 @@ silently flatten or pad them into an unspecified model input.
 | `run_dataset_summary` | Verified stage results → aggregate metrics and final status marker |
 | `run_expert_pipeline` | Composes stage H1 calls under the dataset lock |
 
-The objective and independent validator share stable dynamics/geometry primitives
-but do not share optimizer constraint assembly. Tests use analytic expectations
+The procedural candidate generator and independent validator share stable
+dynamics/geometry primitives. Tests use analytic expectations
 and adversarial references to detect correlated mistakes. JSON artifact hashes
 are integrity/provenance checks, not authentication. Outputs are local research
 files; this CLI is not a service for concurrent hostile tenants.

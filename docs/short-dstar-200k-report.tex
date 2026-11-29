@@ -1,0 +1,123 @@
+\documentclass[10pt,a4paper]{article}
+
+\usepackage[margin=1.55cm]{geometry}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{microtype}
+\usepackage{amsmath}
+\usepackage[hidelinks]{hyperref}
+
+\definecolor{ink}{HTML}{1F2937}
+\definecolor{blue}{HTML}{1D4ED8}
+\definecolor{pale}{HTML}{EFF6FF}
+\definecolor{warn}{HTML}{FFF7ED}
+\renewcommand{\arraystretch}{1.12}
+\setlist{nosep,leftmargin=*}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{3pt}
+\color{ink}
+
+\newcommand{\metric}[1]{\textbf{#1}}
+\begin{document}
+
+\begin{center}
+  {\Large\bfseries Short-$d^\star$--200k: Experiment Setup and Results}\par
+  \vspace{2pt}
+  {\small Conditional trajectory-flow model on short Silverstone arcs}\par
+  \vspace{4pt}
+  {\scriptsize Frozen artefacts: \texttt{.cache/short-dstar-200k} and
+  \texttt{.cache/model-short-dstar-200k} \quad $\vert$ \quad 23 November 2026}
+\end{center}
+
+\vspace{-2pt}
+\hrule
+\vspace{5pt}
+
+\textbf{Summary.}
+The experiment generated 200,000 fixed-track scenes with one nominal shortest-safe
+obstacle-avoidance target per scene, then trained a conditional flow-matching model
+with a $d^\star$ track baseline. Independent target validation accepted 197,324
+targets (98.662\%). On 19,732 held-out validation targets, the model achieved
+$0.05345\,\mathrm{m}$ ADE and near-zero endpoint error, but sampled paths still
+contained obstacle-clearance violations; these diagnostics are not a safety
+certificate.
+
+\section*{1. Experimental setup}
+
+\begin{tabularx}{\linewidth}{@{}>{\bfseries}p{2.4cm}X@{}}
+\toprule
+Dataset & 200 batches $\times$ 1,000 scenes; centreline start and goal; forward goal-arc range $[3.5,12.5]$ m; one nominal guidance condition (shortest validated candidate across both passage sides). Scene-group split weights: 0.50/0.1667/0.1667/0.1667 for train/reference/future-calibration/test.\\
+Track & Fixed Silverstone closed circuit; ellipse radii $(32,36)$ m, centre $(0,0)$ m, left/right tube widths $0.7$ m, 256-point geometric discretisation.\\
+Car & Velocity-disc model with XY output; footprint radius $0.15$ m; horizon $H=96$, $\Delta t=0.4$ s ($38.4$ s horizon); maximum speed and acceleration $1.5$ m/s and $1.5$ m/s$^2$; four integration substeps.\\
+Obstacles & One stationary circular obstacle per scene; along-route location sampled at fraction $[0.2,0.8]$, lateral offset $[-0.1,0.1]$ m, radius $[0.14,0.18]$ m. Required validated surface clearance: $0.12$ m (vehicle footprint included).\\
+Model & Width 256, depth 4, 48 spline knots, fixed endpoints, $d^\star$ track baseline; 200 epochs, batch size 16, AdamW learning rate $5\times10^{-4}$, classifier-free null probability 0.15.\\
+Evaluation & Heun integration with 32 flow steps; validation is group-held-out from the training partition. ADE is mean waypoint Euclidean error; collision is negative swept obstacle surface clearance.\\
+\bottomrule
+\end{tabularx}
+
+\section*{2. Dataset-generation results}
+
+\begin{tabularx}{\linewidth}{@{}l>{\raggedleft\arraybackslash}p{2.1cm}X@{}}
+\toprule
+\textbf{Metric} & \textbf{Value} & \textbf{Interpretation}\\
+\midrule
+Requested scenes & 200,000 & All 200,000 scene records were ready; none were rejected at scene construction.\\
+Validated targets & 197,324 & One target was requested per scene; 2,676 procedural candidates were rejected.\\
+Target acceptance & 98.662\% & Independent export validation, not optimizer status.\\
+Minimum clearance & Mean $0.13655$ m; minimum $0.120001$ m & Meets the configured $0.12$ m target threshold.\\
+Constraint residual & $0$ maximum & No accepted target violated the checked constraints, including track boundary, dynamics, input, terminal, and clearance checks.\\
+Goal error & Mean $1.33\times10^{-18}$ m; maximum $1.78\times10^{-15}$ m & Numerical endpoint agreement.\\
+\bottomrule
+\end{tabularx}
+
+\vspace{3pt}
+\begin{center}
+\small
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+ & \textbf{Train} & \textbf{Reference} & \textbf{Future calibration} & \textbf{Test}\\
+\midrule
+Scene groups & 100,000 & 33,400 & 33,400 & 33,200\\
+Validated targets & 98,680 & 32,941 & 32,949 & 32,754\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section*{3. Learned-model results}
+
+\begin{tabularx}{\linewidth}{@{}l>{\raggedleft\arraybackslash}p{2.3cm}X@{}}
+\toprule
+\textbf{Metric} & \textbf{Value} & \textbf{Scope}\\
+\midrule
+Validation examples & 19,732 & Training-group-held-out validation targets.\\
+ADE & $0.05345$ m & Mean error over all 97 physical waypoints.\\
+FDE & $5.84\times10^{-7}$ m & Mean final-waypoint error.\\
+Obstacle-local ADE & $0.21300$ m & Waypoints within $0.5$ m surface distance of an expert obstacle.\\
+Obstacle-local maximum error & $1.04886$ m & Maximum error among 237,089 local waypoints.\\
+Collision fraction & $7.252\%$ & Samples with negative swept surface clearance.\\
+Surface clearance & $p05=-0.01383$ m; median $0.11300$ m; minimum $-0.31166$ m & Sampled-reference diagnostic; negative values indicate overlap.\\
+Sampling latency & Mean $0.10298$ s & Per validation sample, Heun, 32 steps.\\
+\bottomrule
+\end{tabularx}
+
+\vspace{3pt}
+\colorbox{warn}{\parbox{0.97\linewidth}{\textbf{Interpretation.} The model preserves the fixed endpoints very accurately and has low aggregate path error, but its obstacle-local error and negative-clearance tail remain material. The 7.252\% collision fraction is therefore a model-quality diagnostic, not evidence of deployment safety. The reserved reference, future-calibration, and test targets were not used as model-evaluation claims here.}}
+
+\section*{4. Reproducibility and limitations}
+
+All values above are read from the frozen batch summaries, model metadata, and
+\texttt{evaluation.json}. The expert targets are procedural, independently
+validated candidate routes; they are not globally optimal plans. The setup uses
+stationary obstacles, a circular velocity-disc car, and a fixed Silverstone
+geometry. It does not establish dynamic-obstacle handling, closed-loop tracking
+safety, calibrated uncertainty, or deployment-time guarantees.
+
+\vfill
+\scriptsize\textit{Source metrics:} \texttt{.cache/short-dstar-200k/batch-*/summary.json},
+\texttt{.cache/short-dstar-200k/batches.json}, and
+\texttt{.cache/model-short-dstar-200k/evaluation.json}.
+
+\end{document}

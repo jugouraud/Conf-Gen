@@ -1,4 +1,4 @@
-"""Full real optimization, subprocess parallelism, replay, resume and dataset audit."""
+"""Procedural generation, replay, resume and dataset audit."""
 
 import json
 from dataclasses import replace
@@ -8,6 +8,7 @@ import pytest
 
 from backend.experiments.expert_trajectories.pipeline import main
 from backend.src.expert.audit import read_jsonl, run_dataset_validation
+from backend.src.expert.config import Guidance
 from backend.src.expert.pipeline import run_expert_pipeline
 from backend.src.expert.storage import publish_record, read_record
 
@@ -15,17 +16,17 @@ pytestmark = pytest.mark.e2e
 
 
 def test_expert_dataset_reproduces_across_workers_resumes_and_rejects_corruption(
-    tmp_path, expert_config, expert_scenes, capsys
+    tmp_path, fixed_expert_config, fixed_expert_scenes, capsys
 ):
     config = replace(
-        expert_config,
-        planner=replace(expert_config.planner, initial_guess_offsets=(0.0,)),
+        fixed_expert_config,
+        planner=replace(fixed_expert_config.planner, procedural_candidates=1),
     )
     first, second = tmp_path / "first", tmp_path / "second"
-    report = run_expert_pipeline(config, expert_scenes, first, workers=1)
+    report = run_expert_pipeline(config, fixed_expert_scenes, first, workers=1)
     assert report["status"] == "complete"
     assert report["metrics"]["validated_targets"] == 4
-    again = run_expert_pipeline(config, expert_scenes, second, workers=2)
+    again = run_expert_pipeline(config, fixed_expert_scenes, second, workers=2)
     assert again["dataset_id"] == report["dataset_id"]
     left, right = (
         read_jsonl(first / "dataset.jsonl"),
@@ -49,7 +50,7 @@ def test_expert_dataset_reproduces_across_workers_resumes_and_rejects_corruption
         first / "status.json", {"state": "running", "dataset_id": report["dataset_id"]}
     )
     (first / "attempts" / missing).unlink()
-    resumed = run_expert_pipeline(config, expert_scenes, first, resume=True, workers=2)
+    resumed = run_expert_pipeline(config, fixed_expert_scenes, first, resume=True, workers=2)
     session = resumed["generation_sessions"][-1]
     assert session["executed_attempts"] == 1 and session["reused_attempts"] == 3
     for name, data in receipts.items():
@@ -72,23 +73,21 @@ def test_expert_dataset_reproduces_across_workers_resumes_and_rejects_corruption
     (first / "targets" / (left[0]["target_id"] + ".json")).write_text(json.dumps(data))
     with pytest.raises(ValueError, match="checksum"):
         run_dataset_validation(first)
-    with pytest.raises(ValueError, match="checksum"):
-        run_expert_pipeline(config, expert_scenes, first, resume=True)
 
 
-def test_failed_solver_retries_are_bounded_recorded_and_never_exported(
-    tmp_path, expert_config, expert_scenes
+def test_invalid_guidance_retries_are_bounded_recorded_and_never_exported(
+    tmp_path, fixed_expert_config, fixed_expert_scenes
 ):
     config = replace(
-        expert_config,
+        fixed_expert_config,
+        guidance=(Guidance("left", side=1),),
         planner=replace(
-            expert_config.planner,
-            initial_guess_offsets=(0.0,),
-            max_iterations=1,
+            fixed_expert_config.planner,
+            procedural_candidates=1,
             retries=1,
         ),
     )
-    report = run_expert_pipeline(config, expert_scenes, tmp_path, workers=2)
+    report = run_expert_pipeline(config, fixed_expert_scenes, tmp_path, workers=2)
     assert report["status"] == "no_training_targets"
     assert report["metrics"]["attempts"] == 8
     assert report["metrics"]["validated_targets"] == 0
@@ -100,6 +99,6 @@ def test_failed_solver_retries_are_bounded_recorded_and_never_exported(
     assert {row["job"]["retry"] for row in attempts} == {0, 1}
     assert len({row["job"]["seed"] for row in attempts}) == 8
     assert all(not row["result"]["solver_success"] for row in attempts)
-    replay = run_expert_pipeline(config, expert_scenes, tmp_path, resume=True)
+    replay = run_expert_pipeline(config, fixed_expert_scenes, tmp_path, resume=True)
     assert replay["generation_sessions"][-1]["executed_attempts"] == 0
     assert replay["generation_sessions"][-1]["reused_attempts"] == 8

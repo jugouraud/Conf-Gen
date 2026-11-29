@@ -43,24 +43,32 @@ def run_expert_preparation(
     *,
     resume: bool,
     scene_source: dict | None = None,
+    scene_index_offset: int = 0,
 ) -> dict:
+    if config.planner.generation_method != "procedural" or config.planner.optimizer_fallback:
+        raise ValueError("Only procedural generation without optimizer fallback is supported")
+    if type(scene_index_offset) is not int or scene_index_offset < 0:
+        raise ValueError("scene_index_offset must be a nonnegative integer")
     if not isinstance(raw_scenes, list) or not 4 <= len(raw_scenes) <= MAX_EXPERT_TRAJECTORIES:
         raise ValueError(f"Dataset needs 4..{MAX_EXPERT_TRAJECTORIES} scene records")
-    candidate_count = (
-        config.planner.procedural_candidates
-        if config.planner.generation_method == "procedural"
-        else len(config.planner.initial_guess_offsets)
-    )
+    guidance_indices = (scene_source or {}).get("_guidance_indices")
+    if guidance_indices is not None and (
+        len(guidance_indices) != len(raw_scenes)
+        or any(type(index) is not int or not 0 <= index < len(config.guidance)
+               for index in guidance_indices)
+    ):
+        raise ValueError("Invalid per-scene guidance assignment")
+    candidate_count = config.planner.procedural_candidates
     maximum_attempts = (
         len(raw_scenes)
-        * len(config.guidance)
+        * (1 if guidance_indices is not None else len(config.guidance))
         * candidate_count
         * (1 + config.planner.retries)
     )
     if maximum_attempts > MAX_EXPERT_TRAJECTORIES:
         raise ValueError(f"Dataset exceeds {MAX_EXPERT_TRAJECTORIES:,} bounded attempts")
     records, scene_ids, group_ids, tracks = [], set(), [], set()
-    for index, raw in enumerate(raw_scenes):
+    for index, raw in enumerate(raw_scenes, start=scene_index_offset):
         try:
             scene = Scene.from_record(raw)
         except (ValueError, TypeError, KeyError):
@@ -92,11 +100,11 @@ def run_expert_preparation(
                 "group_id": scene.group_id,
                 "status": "rejected" if reasons else "ready",
                 "reasons": reasons,
+                **({"guidance_index": guidance_indices[index - scene_index_offset]}
+                   if guidance_indices is not None else {}),
             }
         )
-    if config.planner.generation_method == "procedural" and (
-        len(tracks) != 1 or None in tracks
-    ):
+    if len(tracks) != 1 or None in tracks:
         raise ValueError("Procedural datasets require one identical fixed track")
     assignment = assign_groups(group_ids, config.dataset)
     for row in records:
@@ -122,7 +130,9 @@ def run_expert_preparation(
         "scientific_config": science,
         "scenes": records,
         "group_splits": assignment,
-        "scene_source": scene_source or {"kind": "provided_records"},
+        "scene_source": ({key: value for key, value in scene_source.items()
+                          if key != "_guidance_indices"} if scene_source
+                         else {"kind": "provided_records"}),
         "sources": {
             path.relative_to(root).as_posix(): calculate_file_sha256(path)
             for path in source_files

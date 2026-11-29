@@ -26,6 +26,7 @@ class FlowArchitecture:
     context_width: int = 64
     knots: int = 24
     track: dict | None = None
+    track_baseline: str = "dstar"
 
     def __post_init__(self) -> None:
         if type(self.horizon) is not int or not 2 <= self.horizon <= 128 or (
@@ -41,6 +42,8 @@ class FlowArchitecture:
             raise ValueError("Invalid context width")
         if type(self.knots) is not int or not 1 <= self.knots <= 128:
             raise ValueError("Invalid spline knot count")
+        if not isinstance(self.track_baseline, str) or self.track_baseline not in {"dstar", "centerline"}:
+            raise ValueError("Track baseline must be dstar or centerline")
         if self.track is not None:
             if not isinstance(self.track, dict):
                 raise ValueError("Expected fixed-track geometry object")
@@ -103,7 +106,7 @@ class TrajectoryFlowModel(nn.Module):
             ))
         self.guidance = MappingProxyType(descriptions)
         h = architecture
-        self.codec = SplineRepresentation(h.horizon, h.knots, h.track)
+        self.codec = SplineRepresentation(h.horizon, h.knots, h.track, h.track_baseline)
         d = self.codec.dimension
         w = h.context_width
         obstacle_width = 2 * (h.horizon + 1) + 1

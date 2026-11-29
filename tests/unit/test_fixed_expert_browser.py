@@ -1,8 +1,8 @@
 """Fixed expert dataset browsing with verified multi-path overlays."""
 
 import json
-from pathlib import Path
 from dataclasses import asdict
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -13,7 +13,10 @@ from backend.src.common.storage import calculate_file_sha256
 from backend.src.expert.scenes import Scene
 from backend.src.expert.storage import publish_record
 from frontend.expert_browser import (
-    load_prediction_model, read_expert_catalog, render_expert_svg, sample_predicted_path,
+    load_prediction_model,
+    read_expert_catalog,
+    render_expert_svg,
+    sample_predicted_path,
 )
 
 pytestmark = pytest.mark.unit
@@ -152,5 +155,8 @@ def test_predictions_share_the_expert_scene_and_have_distinct_dashed_overlays(tm
     (tmp_path / "metadata.json").write_text(json.dumps({"dataset_id": "wrong"}))
     with pytest.raises(ValueError, match="different expert dataset"):
         load_prediction_model(tmp_path, "0" * 64, catalog)
-    (tmp_path / "metadata.json").write_text(json.dumps({"dataset_id": dataset_id}))
+    (tmp_path / "metadata.json").write_text(json.dumps({
+        "dataset_id": "combined-dataset",
+        "dataset_provenance": [{"dataset_id": dataset_id}],
+    }))
     assert load_prediction_model(tmp_path, "0" * 64, catalog) is model

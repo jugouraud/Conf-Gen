@@ -9,6 +9,7 @@ import pytest
 from backend.experiments.expert_trajectories.pipeline import read_configuration
 from backend.experiments.expert_trajectories.scenes import run_scene_sampling
 from backend.src.expert.config import Guidance
+from backend.src.expert.generate import attempt_job
 from backend.src.expert.procedural import run_expert_procedural
 from backend.src.expert.scenes import Scene
 from backend.src.expert.track import TrackSpec, track_for
@@ -18,7 +19,7 @@ from backend.src.trajectory_flow.representation import SplineRepresentation
 
 pytestmark = pytest.mark.unit
 CONFIG = Path(__file__).resolve().parents[2] / "backend/experiments/expert_trajectories/config.toml"
-FLOW_CONFIG = Path(__file__).resolve().parents[2] / "backend/experiments/trajectory_flow/expert_training.toml"
+SAFE_TRAINING_CONFIG = Path(__file__).resolve().parents[2] / "backend/experiments/trajectory_flow/safe_training_200k.toml"
 
 
 def test_track_is_closed_and_offset_boundaries_are_checked():
@@ -106,8 +107,8 @@ def test_fixed_scene_sampling_is_reproducible_and_grouped():
 
 
 def test_flow_scenes_and_zero_flow_latent_follow_the_centerline():
-    config, settings = read_configuration(FLOW_CONFIG)
-    rows, _ = run_scene_sampling(dict(settings, count=4), config)
+    config, settings = read_configuration(SAFE_TRAINING_CONFIG)
+    rows, _ = run_scene_sampling(dict(settings, count=4, centerline_endpoints=True), config)
     track = track_for(TrackSpec(**settings["track"]))
     for row in rows:
         scene = Scene.from_record(row)
@@ -124,8 +125,50 @@ def test_flow_scenes_and_zero_flow_latent_follow_the_centerline():
         np.testing.assert_allclose(representation.decode(latent[None])[0], expected, atol=1e-8)
 
 
+def test_fixed_circuit_shards_match_one_disjoint_master_seed_sequence():
+    config, settings = read_configuration(SAFE_TRAINING_CONFIG)
+    whole, _ = run_scene_sampling(dict(settings, count=8), config)
+    first, _ = run_scene_sampling(
+        dict(settings, count=4, start_index=0, total_count=8), config
+    )
+    second, _ = run_scene_sampling(
+        dict(settings, count=4, start_index=4, total_count=8), config
+    )
+    assert whole == first + second
+    assert len({row["scene_id"] for row in whole}) == 8
+    assert len({row["group_id"] for row in whole}) == 8
+
+
+def test_safe_training_scenes_select_one_guidance_and_keep_shards_reproducible():
+    config, settings = read_configuration(SAFE_TRAINING_CONFIG)
+    whole, source = run_scene_sampling(dict(settings, count=16), config)
+    first, first_source = run_scene_sampling(
+        dict(settings, count=8, start_index=0, total_count=16), config
+    )
+    second, second_source = run_scene_sampling(
+        dict(settings, count=8, start_index=8, total_count=16), config
+    )
+    assert whole == first + second
+    assert source["_guidance_indices"] == (
+        first_source["_guidance_indices"] + second_source["_guidance_indices"]
+    )
+    for row, guidance_index in zip(whole, source["_guidance_indices"], strict=True):
+        assert not validate_initial_scene(Scene.from_record(row), config)
+        assert bool(row["obstacles"]) == (guidance_index != 0)
+        assert 0.01 <= np.linalg.norm(row["initial_velocity"]) <= 0.08
+    row = {"index": 0, "guidance_index": source["_guidance_indices"][0]}
+    with pytest.raises(ValueError, match="frozen scenario assignment"):
+        attempt_job({"config": config.to_record()}, row,
+                    (row["guidance_index"] + 1) % 3, 0, 0)
+    nominal_scene = Scene.from_record(dict(whole[0], obstacles=[]))
+    generated = run_expert_procedural(
+        nominal_scene, Guidance("nominal"), config, guess=0, seed=13
+    )
+    assert generated["eligible"] and generated["validation"]["valid"]
+
+
 def test_phase3_scene_sampling_mixes_centerline_and_arbitrary_endpoints():
-    config, settings = read_configuration(FLOW_CONFIG)
+    config, settings = read_configuration(SAFE_TRAINING_CONFIG)
     settings = dict(settings, count=48, centerline_endpoints=False, centerline_fraction=0.25)
     rows, _ = run_scene_sampling(settings, config)
     repeated, _ = run_scene_sampling(settings, config)
@@ -163,6 +206,25 @@ def test_obstacle_free_reference_uses_dstar_for_off_center_endpoints():
     representation = SplineRepresentation(config.planner.horizon, 8, asdict(scene.track))
     zeros = np.r_[start, goal, np.zeros(2 * representation.knots)]
     np.testing.assert_allclose(representation.decode(zeros[None])[0], expected, atol=1e-8)
+
+
+def test_centerline_representation_ignores_off_center_endpoint_offsets():
+    config, settings = read_configuration(CONFIG)
+    rows, _ = run_scene_sampling(settings, config)
+    scene = Scene.from_record(dict(rows[0], obstacles=[]))
+    track = track_for(scene.track)
+    start = np.asarray(scene.initial_state[:2])
+    goal = np.asarray(scene.goal)
+    representation = SplineRepresentation(
+        config.planner.horizon, 8, asdict(scene.track), "centerline"
+    )
+    zeros = np.r_[start, goal, np.zeros(2 * representation.knots)]
+    actual = representation.decode(zeros[None])[0]
+    expected = track.centerline_reference(start, goal, representation.progress)
+    np.testing.assert_allclose(actual, expected, atol=1e-8)
+    assert np.max(np.linalg.norm(actual - track.reference(
+        start, goal, representation.progress
+    ), axis=1)) > 0.1
 
 
 def test_obstacle_avoidance_modulates_dstar_without_moving_endpoints():
@@ -284,7 +346,7 @@ def test_sampling_rejects_obstacle_outside_forward_window():
     for name, value in (
         ("obstacle_fraction_range", [0.0, 0.5]),
         ("obstacle_fraction_range", [0.2, 1.0]),
-        ("goal_arc_range", [7.0, 30.0]),
+        ("goal_arc_range", [7.0, 300.0]),
         ("obstacle_lateral_range", [-1.3, 0.1]),
     ):
         invalid = dict(settings, **{name: value})

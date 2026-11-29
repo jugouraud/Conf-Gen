@@ -5,6 +5,7 @@ from dataclasses import asdict, dataclass
 import numpy as np
 
 from backend.src.expert.config import SPLITS, DatasetSettings
+from backend.src.expert.storage import json_data
 from backend.src.expert.track import TrackSpec
 from backend.src.mpc.geometry import frozen_array
 
@@ -111,7 +112,7 @@ class Scene:
         return cls(**dict(row, obstacles=tuple(obstacles)))
 
     def to_record(self) -> dict:
-        return asdict(self)
+        return json_data(asdict(self))
 
 
 def assign_groups(group_ids: list[str], settings: DatasetSettings) -> dict[str, str]:
