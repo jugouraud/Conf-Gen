@@ -229,11 +229,11 @@ real data is unbenchmarked.
 ## Repair flagged final-test paths
 
 After a comparison reports `status: complete`, the paired repair runner can
-consume one detector's frozen decisions. This mode samples one new seed in the
-same scene and guidance for each flagged path, validates the candidate, and
-adopts it only if physically valid. It records the original, candidate and
-after labels and paths; an unsafe or failed candidate leaves the original in
-place. It does not steer toward a retrieved anchor or claim closed-loop safety.
+consume one detector's frozen decisions. The default is now the same-seed
+mixed steering sweep toward a compatible retrieved safe anchor. See
+[mathematical contract and run instructions](trajectory-flow-mixed-steering.md).
+The original independent-seed baseline remains available with `--legacy-reseed`.
+Neither mode claims closed-loop safety.
 
 ```bash
 uv run python -m backend.experiments.trajectory_flow.paired_detection_repair \
@@ -241,7 +241,7 @@ uv run python -m backend.experiments.trajectory_flow.paired_detection_repair \
   --configuration pair_mean \
   --checkpoint .cache/trained-safe-flow \
   --sha256 22f515da23e0c89b791377504b980a131079e8f57101269f5733b32d819d2186 \
-  --repair-seed 20270114 --threads 4 \
+  --lambda-intervals 10 --anchor-field transported --threads 4 \
   --output .cache/trajectory-anchor-repair-20270110-pair-mean
 ```
 

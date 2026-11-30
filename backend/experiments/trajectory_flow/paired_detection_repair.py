@@ -15,9 +15,9 @@ summary.json, and one before/after record per trajectory in trajectories.jsonl.
 No closed-loop tracking claim is made.
 
 With --anchor-comparison, consume one completed trajectory-anchor detection
-result instead of the 4x data. Each flagged path gets one independent
-same-context/guidance flow sample; only physically valid candidates replace
-the original path. This mode does not steer toward a retrieved anchor.
+result instead of the 4x data. Sweep mixed steering toward a retrieved safe
+anchor with the original seed, including lambda=1. Use --legacy-reseed for
+the historical independent-seed replacement baseline.
 """
 
 import argparse
@@ -614,18 +614,36 @@ def main(argv: list[str] | None = None) -> int:
                         help="Repair flagged final-test paths from a completed anchor comparison")
     parser.add_argument("--configuration", choices=("fixed", "pair_mean", "leace"))
     parser.add_argument("--sha256", help="Trusted anchor-comparison checkpoint weights SHA-256")
-    parser.add_argument("--repair-seed", type=int, default=20270114)
+    parser.add_argument("--repair-seed", type=int, default=20270114,
+                        help="Seed for the legacy reseed baseline only")
+    parser.add_argument("--legacy-reseed", action="store_true",
+                        help="Run the historical independent-seed replacement baseline")
+    parser.add_argument("--lambda-intervals", type=int, default=10,
+                        help="Number of equal intervals over the full [0,1] strength sweep")
+    parser.add_argument("--anchor-field", choices=("literal", "transported"), default="transported",
+                        help="Literal drift mixture or endpoint-preserving anchor transfer")
     parser.add_argument("--threads", type=int, default=4)
     args = parser.parse_args(argv)
     if args.anchor_comparison is not None:
         if (args.configuration is None or args.sha256 is None
                 or args.checkpoint is None or args.output is None):
             parser.error("Anchor repair requires --configuration, --checkpoint, --sha256 and --output")
-        result = run_anchor_repair(
-            args.anchor_comparison, args.checkpoint, args.output,
-            trusted_sha256=args.sha256, configuration=args.configuration,
-            repair_seed=args.repair_seed, threads=args.threads,
-        )
+        if args.legacy_reseed:
+            result = run_anchor_repair(
+                args.anchor_comparison, args.checkpoint, args.output,
+                trusted_sha256=args.sha256, configuration=args.configuration,
+                repair_seed=args.repair_seed, threads=args.threads,
+            )
+        else:
+            from backend.experiments.trajectory_flow.mixed_anchor_repair import (
+                run_mixed_anchor_repair,
+            )
+            result = run_mixed_anchor_repair(
+                args.anchor_comparison, args.checkpoint, args.output,
+                trusted_sha256=args.sha256, configuration=args.configuration,
+                threads=args.threads, lambda_intervals=args.lambda_intervals,
+                anchor_field=args.anchor_field,
+            )
         print(json.dumps(result, indent=2))
         return 0
     result = run_experiment(
