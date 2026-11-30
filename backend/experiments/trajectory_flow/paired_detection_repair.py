@@ -13,6 +13,11 @@ From the repository root::
 The output has the frozen reference bank and thresholds in detector.npz,
 summary.json, and one before/after record per trajectory in trajectories.jsonl.
 No closed-loop tracking claim is made.
+
+With --anchor-comparison, consume one completed trajectory-anchor detection
+result instead of the 4x data. Each flagged path gets one independent
+same-context/guidance flow sample; only physically valid candidates replace
+the original path. This mode does not steer toward a retrieved anchor.
 """
 
 import argparse
@@ -23,14 +28,24 @@ import re
 import shutil
 import tempfile
 from collections import Counter
+from dataclasses import asdict
 from pathlib import Path
 
 import numpy as np
+import torch
 from sklearn.metrics import roc_auc_score
+from threadpoolctl import threadpool_limits
 from tqdm.auto import tqdm
 
+from backend.experiments.expert_trajectories.pipeline import read_configuration
+from backend.experiments.trajectory_flow.anchor_data import (
+    context_from_scene,
+    iter_records,
+    physical_fingerprint,
+)
+from backend.experiments.trajectory_flow.bank_data import label_generated_reference
 from backend.experiments.trajectory_flow.obstacle_blind_dstar import _dstar_reference
-from backend.src.common.storage import calculate_file_sha256, write_json
+from backend.src.common.storage import calculate_file_sha256, relocate_path, write_json
 from backend.src.detection.calibration import (
     calculate_conformal_cutoff,
     cap_unsafe_cutoff,
@@ -40,6 +55,7 @@ from backend.src.expert.storage import (
     digest,
     parse_json,
     publish_jsonl,
+    publish_record,
     read_record,
 )
 from backend.src.expert.track import TrackSpec, track_for
@@ -406,11 +422,184 @@ def run_experiment(aware_root: Path, checkpoint: Path, output: Path, *,
         raise
 
 
+def run_anchor_repair(comparison: Path, checkpoint: Path, output: Path, *,
+                      trusted_sha256: str, configuration: str, repair_seed: int,
+                      threads: int = 4) -> dict:
+    """Try one independent flow replacement per flagged comparison path."""
+    if (configuration not in {"fixed", "pair_mean", "leace"}
+            or type(repair_seed) is not int or not 0 <= repair_seed < 2**32
+            or type(threads) is not int or not 1 <= threads <= 32):
+        raise ValueError("Invalid anchor repair settings")
+    comparison, checkpoint, output = (path.resolve() for path in (comparison, checkpoint, output))
+    if (output.exists() or output in (comparison, checkpoint)
+            or output in comparison.parents or comparison in output.parents
+            or output in checkpoint.parents or checkpoint in output.parents):
+        raise ValueError("Repair output must be new and separate from inputs")
+    status = read_record(comparison / "status.json")
+    if status.get("status") != "complete":
+        raise ValueError("Anchor comparison must be complete before repair")
+    experiment = read_record(comparison / "experiment.json")
+    reference = read_record(comparison / "reference.json")
+    sampling = read_record(comparison / "final_test" / "sampling.json")
+    thresholds = read_record(comparison / configuration / "calibration.json")
+    frozen_thresholds = read_record(comparison / "calibration.json")[configuration]
+    settings = experiment["config"]
+    suite = relocate_path(settings["suite"])
+    config_path = relocate_path(settings["config"])
+    samples_path = comparison / "final_test" / "samples.jsonl"
+    decisions_path = comparison / configuration / "test_decisions.jsonl"
+    decisions_sha = calculate_file_sha256(decisions_path)
+    scenes_path = suite / "final_test" / "scenes.jsonl"
+    suite_summary = read_record(suite / "summary.json")
+    checkpoint_metadata = read_record(checkpoint / "metadata.json")
+    count = sampling.get("count")
+    if (experiment.get("schema") != "trajectory-anchor-comparison-v1"
+            or reference.get("schema") != "trajectory-adaptive-reference-v1"
+            or reference.get("feature") != "trajectory_signature"
+            or relocate_path(settings["checkpoint"]) != checkpoint
+            or settings["sha256"] != trusted_sha256 or reference["checkpoint_sha256"] != trusted_sha256
+            or reference["checkpoint_metadata_sha256"] != calculate_file_sha256(checkpoint / "metadata.json")
+            or reference["config_sha256"] != calculate_file_sha256(config_path)
+            or reference["suite_summary_sha256"] != calculate_file_sha256(suite / "summary.json")
+            or suite_summary.get("schema") != "trajectory-flow-scenario-suite-v1"
+            or suite_summary.get("cross_role_duplicate_physical_scenarios") != 0
+            or suite_summary["artifacts"]["final_test"] != calculate_file_sha256(scenes_path)
+            or sampling.get("scenes_sha256") != suite_summary["artifacts"]["final_test"]
+            or sampling.get("samples_sha256") != calculate_file_sha256(samples_path)
+            or thresholds != frozen_thresholds
+            or sampling.get("role") != "final_test" or sampling.get("feature") != reference["feature"]
+            or sampling.get("solver") != reference["solver"] or sampling.get("steps") != reference["steps"]
+            or type(count) is not int or not 1 <= count <= 20_000
+            or count != suite_summary["roles"]["final_test"]["validated_scenarios"]
+            or checkpoint_metadata.get("weights_sha256") != trusted_sha256
+            or repair_seed == settings["seed"]):
+        raise ValueError("Anchor comparison, suite, checkpoint or repair seed differs")
+    if output == suite or output in suite.parents or suite in output.parents:
+        raise ValueError("Repair output must be separate from the scenario suite")
+    config, config_settings = read_configuration(config_path)
+    guidance = {item.name: item for item in config.guidance}
+    torch.set_num_threads(threads)
+    with threadpool_limits(limits=threads):
+        model = load_flow_checkpoint(checkpoint, expected_sha256=trusted_sha256, device="cpu")
+        if (model.revision != reference["model_revision"]
+                or model.architecture.track != asdict(TrackSpec(**config_settings["track"]))
+                or model.architecture.horizon != config.planner.horizon
+                or not np.isclose(model.architecture.dt, config.planner.dt, atol=1e-12, rtol=0)
+                or any(dict(model.guidance[g.name]) != {
+                    "side": g.side, "speed_scale": g.speed_scale, "obstacle_index": g.obstacle_index,
+                } for g in config.guidance)):
+            raise ValueError("Repair model differs from comparison geometry")
+        output.parent.mkdir(parents=True, exist_ok=True)
+        staging = Path(tempfile.mkdtemp(prefix=f".{output.name}.", dir=output.parent))
+        try:
+            records, counts, seen = [], Counter(), set()
+            sources = zip(iter_records(scenes_path), iter_records(samples_path),
+                          iter_records(decisions_path), strict=True)
+            for index, (scene_row, sample, decision) in enumerate(
+                    tqdm(sources, total=count, desc="Repairing anchor decisions", unit="scene")):
+                scenario_id = scene_row["scenario_id"]
+                scene = Scene.from_record(scene_row["observation"])
+                name = scene_row["guidance"]
+                if (index >= count or scenario_id in seen
+                        or scenario_id != sample["scenario_id"] or scenario_id != decision["scenario_id"]
+                        or scene_row["group_id"] != sample["group_id"] or name != sample["guidance"]
+                        or name not in guidance or sample["label"] != decision["label"]
+                        or sample["label"] not in {"safe", "unsafe"}
+                        or scene_row["physical_fingerprint"] != physical_fingerprint(scene_row["observation"], name)
+                        or sample["physical_fingerprint"] != scene_row["physical_fingerprint"]
+                        or scene.track is None or asdict(scene.track) != model.architecture.track):
+                    raise ValueError("Repair scene, sample or decision identity differs")
+                seen.add(scenario_id)
+                before_path = np.asarray(sample["generated_trajectory"], dtype=np.float64)
+                before = label_generated_reference(scene, guidance[name], config, before_path)
+                if (before["label"] != sample["label"]
+                        or before["validation"]["valid"] is not sample["validation"]["valid"]):
+                    raise ValueError("Saved path physical label differs from validator")
+                ds, du = decision["d_safe"], decision["d_unsafe"]
+                if (not np.isfinite([ds, du]).all() or min(ds, du) < 0
+                        or type(decision["safe_flag"]) is not bool
+                        or type(decision["unsafe_flag"]) is not bool
+                        or type(decision["flagged"]) is not bool
+                        or decision["safe_flag"] != (ds > thresholds["r_safe"])
+                        or decision["unsafe_flag"] != (du <= thresholds["r_unsafe"])
+                        or decision["flagged"] != (decision["safe_flag"] or decision["unsafe_flag"])):
+                    raise ValueError("Repair decision differs from frozen calibration")
+                after_path, after = before_path, before
+                candidate_path, candidate, error, seed = None, None, None, None
+                repair_status = "not_flagged"
+                if decision["flagged"]:
+                    seed = int(np.random.SeedSequence(repair_seed, spawn_key=(index,)).generate_state(1)[0])
+                    if seed == sample["seed"]:
+                        raise ValueError("Repair seed repeats the original sample")
+                    try:
+                        candidate_path = run_flow_sampling(
+                            model, context_from_scene(scene, config), name, seed=seed,
+                            steps=reference["steps"], solver=reference["solver"],
+                        ).reference
+                        candidate = label_generated_reference(scene, guidance[name], config, candidate_path)
+                    except (ValueError, FloatingPointError, OverflowError, RuntimeError) as failure:
+                        candidate_path = None
+                        error = str(failure)[:200]
+                        repair_status = "repair_failed"
+                    else:
+                        repair_status = "repaired" if candidate["label"] == "safe" else "candidate_unsafe"
+                        if repair_status == "repaired":
+                            after_path, after = candidate_path, candidate
+                counts[repair_status] += 1
+                counts[f"before_{before['label']}"] += 1
+                counts[f"after_{after['label']}"] += 1
+                if decision["flagged"]:
+                    counts[f"flagged_before_{before['label']}"] += 1
+                    counts[f"flagged_after_{after['label']}"] += 1
+                records.append({
+                    "scenario_id": scenario_id, "guidance": name, "flagged": decision["flagged"],
+                    "safe_flag": decision["safe_flag"], "unsafe_flag": decision["unsafe_flag"],
+                    "d_safe": ds, "d_unsafe": du, "before_label": before["label"],
+                    "after_label": after["label"], "repair_status": repair_status,
+                    "original_seed": sample["seed"], "repair_seed": seed,
+                    "before_safety_score": before["safety_score"],
+                    "after_safety_score": after["safety_score"],
+                    "before_minimum_obstacle_clearance_m": before["minimum_obstacle_clearance_m"],
+                    "after_minimum_obstacle_clearance_m": after["minimum_obstacle_clearance_m"],
+                    "candidate_label": None if candidate is None else candidate["label"],
+                    "candidate_trajectory": None if candidate_path is None else candidate_path,
+                    "after_trajectory": after_path, "repair_error": error,
+                })
+            if len(records) != count:
+                raise ValueError("Repair decisions or samples are incomplete")
+            model.assert_frozen()
+            if (calculate_file_sha256(scenes_path) != sampling["scenes_sha256"]
+                    or calculate_file_sha256(samples_path) != sampling["samples_sha256"]
+                    or calculate_file_sha256(decisions_path) != decisions_sha):
+                raise ValueError("Repair source artifacts changed during execution")
+            publish_jsonl(staging / "trajectories.jsonl", records)
+            report = {
+                "schema": "trajectory-anchor-repair-v1", "status": "complete",
+                "configuration": configuration, "comparison": str(comparison),
+                "comparison_experiment_sha256": calculate_file_sha256(comparison / "experiment.json"),
+                "comparison_reference_sha256": calculate_file_sha256(comparison / "reference.json"),
+                "comparison_decisions_sha256": decisions_sha,
+                "comparison_samples_sha256": sampling["samples_sha256"],
+                "checkpoint_sha256": trusted_sha256, "suite_scenes_sha256": sampling["scenes_sha256"],
+                "repair_seed": repair_seed, "solver": reference["solver"], "steps": reference["steps"],
+                "count": count, "counts": dict(counts),
+                "replacement_policy": "one new same-context/guidance flow seed per flagged path; adopt only physically valid candidates",
+                "trajectories_sha256": calculate_file_sha256(staging / "trajectories.jsonl"),
+                "not_a_safety_certificate": True,
+            }
+            publish_record(staging / "summary.json", report)
+            os.replace(staging, output)
+            return report
+        except BaseException:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--aware", type=Path, default=DEFAULT_AWARE)
-    parser.add_argument("--checkpoint", type=Path, default=DEFAULT_CHECKPOINT)
-    parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
+    parser.add_argument("--checkpoint", type=Path)
+    parser.add_argument("--output", type=Path)
     parser.add_argument("--test-groups", type=int, default=10_000,
                         help="Total original test scenes to sample (50%% bank, 10%% calibration, 40%% evaluation)")
     parser.add_argument("--trusted-aware", action="store_true",
@@ -421,9 +610,26 @@ def main(argv: list[str] | None = None) -> int:
                         help="Optional lower-quantile cap using safe calibration groups")
     parser.add_argument("--sampler-steps", type=int, default=16)
     parser.add_argument("--sampler-solver", choices=("euler", "heun"), default="heun")
+    parser.add_argument("--anchor-comparison", type=Path,
+                        help="Repair flagged final-test paths from a completed anchor comparison")
+    parser.add_argument("--configuration", choices=("fixed", "pair_mean", "leace"))
+    parser.add_argument("--sha256", help="Trusted anchor-comparison checkpoint weights SHA-256")
+    parser.add_argument("--repair-seed", type=int, default=20270114)
+    parser.add_argument("--threads", type=int, default=4)
     args = parser.parse_args(argv)
+    if args.anchor_comparison is not None:
+        if (args.configuration is None or args.sha256 is None
+                or args.checkpoint is None or args.output is None):
+            parser.error("Anchor repair requires --configuration, --checkpoint, --sha256 and --output")
+        result = run_anchor_repair(
+            args.anchor_comparison, args.checkpoint, args.output,
+            trusted_sha256=args.sha256, configuration=args.configuration,
+            repair_seed=args.repair_seed, threads=args.threads,
+        )
+        print(json.dumps(result, indent=2))
+        return 0
     result = run_experiment(
-        args.aware, args.checkpoint, args.output,
+        args.aware, args.checkpoint or DEFAULT_CHECKPOINT, args.output or DEFAULT_OUTPUT,
         test_groups=args.test_groups, seed=args.seed, alpha=args.alpha,
         sampler_steps=args.sampler_steps, sampler_solver=args.sampler_solver,
         unsafe_fpr_cap=args.unsafe_fpr_cap, trusted_aware=args.trusted_aware)
