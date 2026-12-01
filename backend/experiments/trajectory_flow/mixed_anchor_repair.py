@@ -16,8 +16,15 @@ from backend.experiments.trajectory_flow.anchor_data import (
     iter_records,
     physical_fingerprint,
 )
+from backend.experiments.trajectory_flow.anchor_data import context_from_scene
 from backend.experiments.trajectory_flow.anchor_inputs import run_anchor_inputs
 from backend.experiments.trajectory_flow.bank_data import label_generated_reference
+from backend.experiments.trajectory_flow.common_state_bank import run_common_state_bank
+from backend.experiments.trajectory_flow.directional_selection import run_directional_selection
+from backend.experiments.trajectory_flow.geometry_selection import (
+    GEOMETRY_MODES, GEOMETRY_WEIGHT, load_geometry_bank, run_geometry_selection,
+)
+from backend.src.trajectory_flow.common_state_steering import CommonStateCorrection
 from backend.experiments.trajectory_flow.mixed_anchor_selection import (
     load_safe_providers,
     run_mixed_anchor_selection,
@@ -61,7 +68,8 @@ def _decision(bank, signature, configuration, thresholds, saved):
 
 def run_mixed_anchor_repair(comparison: Path, checkpoint: Path, output: Path, *,
                             trusted_sha256: str, configuration: str, threads: int = 4,
-                            lambda_intervals: int = 10, anchor_field: str = "transported") -> dict:
+                            lambda_intervals: int = 10, anchor_field: str = "transported",
+                            directional_beta: float = 1.0, geometry_retrieval: str = "off") -> dict:
     """Freeze the original detector; evaluate every lambda including full steering.
 
     No calibration/test labels enter anchor selection or schedule search. All
@@ -70,7 +78,12 @@ def run_mixed_anchor_repair(comparison: Path, checkpoint: Path, output: Path, *,
     """
     if (configuration not in CONFIGURATIONS or type(threads) is not int or not 1 <= threads <= 32
             or type(lambda_intervals) is not int or not 1 <= lambda_intervals <= 100
-            or anchor_field not in {"literal", "transported"}):
+            or anchor_field not in {"literal", "transported", "directional_leace", "directional_leace_nearest",
+                                    "common_state_leace", "common_state_leace_nearest",
+                                    "query_context_leace", "query_context_leace_nearest"}
+            or not np.isfinite(directional_beta) or directional_beta <= 0
+            or geometry_retrieval not in GEOMETRY_MODES
+            or (geometry_retrieval != "off" and anchor_field != "directional_leace_nearest")):
         raise ValueError("Invalid mixed repair settings")
     comparison, checkpoint, output = (p.resolve() for p in (comparison, checkpoint, output))
     if read_record(comparison / "status.json")["status"] != "complete":
@@ -135,7 +148,25 @@ def run_mixed_anchor_repair(comparison: Path, checkpoint: Path, output: Path, *,
                     or inputs.suite_counts["final_test"] != count
                     or inputs.suite_hashes["final_test"] != sampling["scenes_sha256"]):
                 raise ValueError("Reconstructed frozen bank or suite differs from comparison")
-            providers = load_safe_providers(sources["pairs"], sources["nominal_safe"], reference, inputs.bank)
+            query_context = anchor_field in {"query_context_leace", "query_context_leace_nearest"}
+            common_state = query_context or anchor_field in {"common_state_leace", "common_state_leace_nearest"}
+            nearest = anchor_field in {"directional_leace_nearest", "common_state_leace_nearest",
+                                       "query_context_leace_nearest"}
+            directional = common_state or nearest or anchor_field == "directional_leace"
+            contrasts = (run_common_state_bank(inputs, sources["pairs"], reference)
+                         if common_state else None)
+            eligible = (np.array([sid in contrasts for sid in inputs.bank.safe_ids[:inputs.bank.paired_count]],
+                                 dtype=bool) if common_state else None)
+            if common_state and not eligible.any():
+                raise ValueError("No development pair has a verified same-seed guidance contrast")
+            providers = None if directional else load_safe_providers(
+                sources["pairs"], sources["nominal_safe"], reference, inputs.bank)
+            projected_midpoints = (inputs.bank.eraser.transform(
+                inputs.bank.midpoints[:inputs.bank.paired_count]) if directional else None)
+            geometry_groups = (load_geometry_bank(inputs, sources["pairs"], reference, projected_midpoints)
+                               if geometry_retrieval != "off" else None)
+            target_scale = (inputs.model.target_scale.detach().cpu().numpy()
+                            if geometry_groups is not None else None)
             guidance_by_name = {g.name: g for g in inputs.config.guidance}
             counters = [Counter() for _ in strengths]
             counts, seen, physical_seen = Counter(), set(), set(inputs.reference_physical_ids)
@@ -172,11 +203,39 @@ def run_mixed_anchor_repair(comparison: Path, checkpoint: Path, output: Path, *,
                         counts["flagged"] += 1
                         if physical["label"] == "unsafe":
                             counts["flagged_unsafe"] += 1
-                        record = run_mixed_anchor_selection(inputs.bank, scores, signature, providers, observation, name)
+                        anchor = None
+                        if geometry_groups is not None:
+                            choice = run_geometry_selection(inputs.bank, projected_midpoints, geometry_groups,
+                                context_from_scene(scene, inputs.config), signature,
+                                mode=geometry_retrieval, target_scale=target_scale)
+                            if choice is not None:
+                                anchor = choice.correction
+                                result.update(directional_pairs=anchor.pairs, directional_weights=anchor.weights,
+                                              directional_distances=anchor.distances,
+                                              geometry_leace_distance=choice.leace_distance,
+                                              geometry_distance=choice.geometry_distance)
+                        elif directional:
+                            anchor = run_directional_selection(inputs.bank, projected_midpoints,
+                                                               signature, beta=directional_beta,
+                                                               mode="nearest" if nearest else "weighted",
+                                                               eligible=eligible)
+                            result.update(directional_pairs=anchor.pairs, directional_weights=anchor.weights,
+                                          directional_distances=anchor.distances)
+                            if common_state:
+                                selected = tuple(contrasts[safe_id] for safe_id, _ in anchor.pairs)
+                                result.update(common_state_reference_seeds=[item.seed for item in selected],
+                                              common_state_safe_guidance=[item.guidance for item in selected],
+                                              common_state_unsafe_guidance="nominal")
+                                anchor = CommonStateCorrection(tuple(item.context for item in selected),
+                                                               tuple(item.guidance for item in selected),
+                                                               anchor.weights)
+                        else:
+                            record = run_mixed_anchor_selection(inputs.bank, scores, signature, providers, observation, name)
+                            if record is not None:
+                                result.update(anchor_id=record.sample_id, anchor_seed=record.seed)
+                                anchor = replay_anchor(inputs, record)
                         result["repair_status"] = "missing_compatible_anchor"
-                        if record is not None:
-                            result.update(anchor_id=record.sample_id, anchor_seed=record.seed)
-                            anchor = replay_anchor(inputs, record)
+                        if anchor is not None:
                             sweep, chosen = run_mixed_anchor_sweep(inputs, scene, guidance, sample, anchor,
                                                          thresholds, configuration, strengths, anchor_field)
                             result.update(sweep=sweep, repair_status="repair_infeasible")
@@ -216,18 +275,45 @@ def run_mixed_anchor_repair(comparison: Path, checkpoint: Path, output: Path, *,
                     "unsafe_to_safe_rate": counter["unsafe_to_safe"] / counts["flagged_unsafe"] if counts["flagged_unsafe"] else None})
             write_csv(staging / "lambda_sweep.csv", summary_rows)
             report = {"schema": "trajectory-mixed-anchor-repair-v1", "status": "complete",
-                      "base_commit": "dd8af5ef5c6980c87a38a3d5a916147f6c29c49d",
+                      "base_commit": "c1704d540ff41ef3ebf96af301ff05f536122b7c",
                       "configuration": configuration, "comparison": str(comparison),
                       "checkpoint_sha256": trusted_sha256, "source_sha256": hashes,
                       "implementation": calculate_source_fingerprints([
                           "backend/experiments/trajectory_flow/mixed_anchor_repair.py",
                           "backend/experiments/trajectory_flow/mixed_anchor_selection.py",
                           "backend/experiments/trajectory_flow/mixed_anchor_sweep.py",
-                          "backend/src/trajectory_flow/mixed_steering.py"]),
+                          "backend/src/trajectory_flow/mixed_steering.py",
+                          "backend/experiments/trajectory_flow/directional_selection.py",
+                          "backend/src/trajectory_flow/directional_steering.py",
+                          "backend/experiments/trajectory_flow/common_state_bank.py",
+                          "backend/src/trajectory_flow/common_state_steering.py",
+                          "backend/experiments/trajectory_flow/geometry_selection.py"]),
                       "anchor_field": anchor_field, "strengths": strengths, "threads": threads,
                       "solver": inputs.solver, "steps": inputs.steps, "count": count, "counts": dict(counts),
-                      "selection": "nearest compatible retrieved safe anchor; minimum signature-accepted constant strength",
-                      "seed_policy": "same original seed for every strength; anchor seed only defines anchor transport",
+                      "directional_beta": directional_beta if directional and not nearest else None,
+                      "directional_k": (1 if nearest else min(inputs.bank.k, len(contrasts)) if common_state
+                                        else inputs.bank.k) if directional else None,
+                      "geometry_retrieval": geometry_retrieval,
+                      "geometry_weight": GEOMETRY_WEIGHT if geometry_retrieval in {"hybrid", "aligned"} else None,
+                      "geometry_groups": ({str(k): {"count": len(g.indices), "mean": g.mean.tolist(),
+                          "std": g.std.tolist(), "leace_scale": g.leace_scale, "geometry_scale": g.geometry_scale}
+                          for k, g in geometry_groups.items()} if geometry_groups is not None else None),
+                      "common_state_eligible_pairs": len(contrasts) if common_state else None,
+                      "common_state_retrieval": "original paired midpoints, eligible subset" if common_state else None,
+                      "common_state_evaluation_context": ("query" if query_context else "reference") if common_state else None,
+                      "selection": (f"{geometry_retrieval} nearest same-obstacle-count paired midpoint; "
+                                    "minimum signature-accepted constant strength" if geometry_groups is not None else
+                                    "LEACE eligible original paired midpoints; query-context guided-minus-nominal; "
+                                    "minimum signature-accepted constant strength" if query_context else
+                                    "LEACE eligible original paired midpoints; same-state guided-minus-nominal; "
+                                    "minimum signature-accepted constant strength" if common_state else
+                                    "nearest LEACE projected paired midpoint; raw safe-minus-unsafe; "
+                                    "minimum signature-accepted constant strength" if nearest else
+                                    "LEACE projected paired midpoints; weighted raw safe-minus-unsafe; "
+                                    "minimum signature-accepted constant strength" if directional else
+                                    "nearest compatible retrieved safe anchor; minimum signature-accepted constant strength"),
+                      "seed_policy": ("same original seed for every strength; no anchor replay" if directional else
+                                      "same original seed for every strength; anchor seed only defines anchor transport"),
                       "trajectories_sha256": calculate_file_sha256(staging / "trajectories.jsonl"),
                       "sweep_sha256": calculate_file_sha256(staging / "lambda_sweep.csv"),
                       "not_a_safety_certificate": True}

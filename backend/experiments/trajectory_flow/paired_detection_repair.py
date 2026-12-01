@@ -620,10 +620,19 @@ def main(argv: list[str] | None = None) -> int:
                         help="Run the historical independent-seed replacement baseline")
     parser.add_argument("--lambda-intervals", type=int, default=10,
                         help="Number of equal intervals over the full [0,1] strength sweep")
-    parser.add_argument("--anchor-field", choices=("literal", "transported"), default="transported",
-                        help="Literal drift mixture or endpoint-preserving anchor transfer")
+    parser.add_argument("--anchor-field",
+                        choices=("literal", "transported", "directional_leace", "directional_leace_nearest",
+                                 "common_state_leace", "common_state_leace_nearest",
+                                 "query_context_leace", "query_context_leace_nearest"),
+                        default="transported", help="Mixed anchor drift or LEACE directional, common-state or query-context steering")
+    parser.add_argument("--directional-beta", type=float, default=1.0,
+                        help="Positive temperature for weighted LEACE steering only (projected Euclidean units)")
+    parser.add_argument("--geometry-retrieval", choices=("off", "leace", "geometry", "hybrid", "aligned"),
+                        default="off", help="Geometry ablation for directional_leace_nearest only")
     parser.add_argument("--threads", type=int, default=4)
     args = parser.parse_args(argv)
+    if args.geometry_retrieval != "off" and (args.anchor_comparison is None or args.legacy_reseed):
+        parser.error("Geometry retrieval requires the non-legacy anchor comparison")
     if args.anchor_comparison is not None:
         if (args.configuration is None or args.sha256 is None
                 or args.checkpoint is None or args.output is None):
@@ -642,7 +651,8 @@ def main(argv: list[str] | None = None) -> int:
                 args.anchor_comparison, args.checkpoint, args.output,
                 trusted_sha256=args.sha256, configuration=args.configuration,
                 threads=args.threads, lambda_intervals=args.lambda_intervals,
-                anchor_field=args.anchor_field,
+                anchor_field=args.anchor_field, directional_beta=args.directional_beta,
+                geometry_retrieval=args.geometry_retrieval,
             )
         print(json.dumps(result, indent=2))
         return 0

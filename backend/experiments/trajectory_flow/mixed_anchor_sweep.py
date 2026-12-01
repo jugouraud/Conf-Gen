@@ -5,9 +5,15 @@ import torch
 
 from backend.experiments.trajectory_flow.anchor_data import context_from_scene
 from backend.experiments.trajectory_flow.bank_data import label_generated_reference
+from backend.experiments.trajectory_flow.directional_selection import DirectionalCorrection
 from backend.experiments.trajectory_flow.mixed_anchor_selection import SafeAnchorRecord
 from backend.src.expert.scenes import Scene
 from backend.src.trajectory_flow.adaptive_anchors import score_anchor_banks
+from backend.src.trajectory_flow.directional_steering import run_directional_steering
+from backend.src.trajectory_flow.common_state_steering import (
+    CommonStateCorrection,
+    run_common_state_steering,
+)
 from backend.src.trajectory_flow.mixed_steering import (
     SteeringAnchor,
     run_mixed_steering,
@@ -54,7 +60,7 @@ def choose_strength(candidates: list[dict]) -> int | None:
     return min(feasible)[1] if feasible else None
 
 
-def run_mixed_anchor_sweep(inputs, scene, guidance, sample, anchor: SteeringAnchor,
+def run_mixed_anchor_sweep(inputs, scene, guidance, sample, anchor: SteeringAnchor | DirectionalCorrection | CommonStateCorrection,
                            thresholds: dict, configuration: str, strengths: tuple[float, ...],
                            mode: str) -> tuple[list[dict], int | None]:
     """Re-integrate on actual states, not affine interpolation of stored signatures."""
@@ -65,10 +71,18 @@ def run_mixed_anchor_sweep(inputs, scene, guidance, sample, anchor: SteeringAnch
     context = context_from_scene(scene, config)
     traces, candidates = [], []
     # Replaying the original seed is an integrity check, not a new seed search.
-    with torch.inference_mode():
-        initial = model.initialize(context, np.random.default_rng(sample["seed"]), None)
-        target = torch.cat((initial[:4], anchor.terminal[4:]))
-        target_path = model.decode(target).detach().cpu().numpy().astype(np.float64)
+    query_context = mode in {"query_context_leace", "query_context_leace_nearest"}
+    common_state = query_context or mode in {"common_state_leace", "common_state_leace_nearest"}
+    directional = common_state or mode in {"directional_leace", "directional_leace_nearest"}
+    expected_type = (CommonStateCorrection if common_state else
+                     DirectionalCorrection if directional else SteeringAnchor)
+    if not isinstance(anchor, expected_type):
+        raise ValueError("Steering mode and correction type differ")
+    if not directional:
+        with torch.inference_mode():
+            initial = model.initialize(context, np.random.default_rng(sample["seed"]), None)
+            target = torch.cat((initial[:4], anchor.terminal[4:]))
+            target_path = model.decode(target).detach().cpu().numpy().astype(np.float64)
     for strength in strengths:
         item = {"strength": strength, "integrated_strength": strength,
                 "signature_accepted": False, "error": None, "label": None,
@@ -76,9 +90,19 @@ def run_mixed_anchor_sweep(inputs, scene, guidance, sample, anchor: SteeringAnch
                 "minimum_obstacle_clearance_m": None, "trajectory": None,
                 "full_anchor_path_error_m": None}
         try:
-            trace = run_mixed_steering(model, context, guidance.name, anchor,
-                        seed=sample["seed"], steps=inputs.steps, solver=inputs.solver,
-                        count=inputs.signature_count, strength=strength, mode=mode)
+            if common_state:
+                trace = run_common_state_steering(model, context, guidance.name, anchor,
+                            seed=sample["seed"], steps=inputs.steps, solver=inputs.solver,
+                            count=inputs.signature_count, strength=strength,
+                            evaluation_context="query" if query_context else "reference")
+            elif directional:
+                trace = run_directional_steering(model, context, guidance.name, anchor.values,
+                            seed=sample["seed"], steps=inputs.steps, solver=inputs.solver,
+                            count=inputs.signature_count, strength=strength)
+            else:
+                trace = run_mixed_steering(model, context, guidance.name, anchor,
+                            seed=sample["seed"], steps=inputs.steps, solver=inputs.solver,
+                            count=inputs.signature_count, strength=strength, mode=mode)
         except (ValueError, RuntimeError, ArithmeticError) as failure:
             if strength == 0:
                 raise
@@ -89,7 +113,7 @@ def run_mixed_anchor_sweep(inputs, scene, guidance, sample, anchor: SteeringAnch
         if strength == 0:
             _check_replay(path, sample["generated_trajectory"], PATH_ATOL, "Nominal path replay differs")
             _check_replay(trace.signature, sample["signature"], SIGNATURE_ATOL, "Nominal signature replay differs")
-        if strength == 1:
+        if strength == 1 and not directional:
             item["full_anchor_path_error_m"] = float(np.max(np.abs(path - target_path)))
             if mode == "transported":
                 _check_replay(path, target_path, TRANSPORT_ATOL, "Full steering did not reproduce transported anchor")
