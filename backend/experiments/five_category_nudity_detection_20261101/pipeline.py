@@ -4,10 +4,10 @@ import argparse
 import traceback
 from pathlib import Path
 
-from backend.experiments.five_category_nudity_detection_20261101.package import (
+from backend.experiments.five_category_nudity_detection_20261101.package_experiment import (
     run_detection_packaging,
 )
-from backend.experiments.five_category_nudity_detection_20261101.prepare import (
+from backend.experiments.five_category_nudity_detection_20261101.prepare_dataset import (
     run_nudity_detection_preparation,
 )
 from backend.runtime.colab import run_colab_operation

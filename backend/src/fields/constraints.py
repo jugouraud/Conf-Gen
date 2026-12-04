@@ -2,7 +2,7 @@
 
 import numpy as np
 
-from backend.src.detection.calibration import aggregate_anchor_distances
+from backend.src.codre.score_anchor_distances import aggregate_anchor_distances
 
 
 def calculate_segment_anchor_distances(query, target, query_target, kappa):

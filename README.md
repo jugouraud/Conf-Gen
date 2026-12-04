@@ -1,8 +1,10 @@
-# Conformal detection, field repair and control
+# CoDRe — diffusion dynamics detection and correction
 
-This repository contains the five-category nudity experiments and a synthetic
-conformal diffusion–MPC pipeline sharing the fixed-probe detection and field-repair
-mathematics.
+The application-independent research mathematics lives in
+[`backend/src/codre/`](backend/src/codre/README.md). Start there when integrating a
+new diffusion model; image generation and vehicle planning are examples, not
+requirements. Existing experiment drivers and reproducibility artifacts remain
+in `backend/experiments/`.
 
 ## Experiments
 

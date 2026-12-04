@@ -28,7 +28,7 @@ def read_configuration(path: Path) -> tuple[FlowArchitecture, TrainingSettings, 
         allowed = {f.name for f in fields(cls)}
         optional = (
             {"rollout_focus_weight", "rollout_clearance_weight",
-             "rollout_steps", "rollout_batch_size"}
+             "rollout_steps", "rollout_batch_size"} | {key for key in allowed if key.startswith("dynamic_")}
             if name == "training" else {"track_baseline"}
         )
         if set(config[name]) - allowed or not (allowed - optional) <= set(config[name]):

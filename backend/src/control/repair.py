@@ -4,17 +4,17 @@ from collections.abc import Callable, Sequence
 
 import numpy as np
 
+from backend.src.codre.build_steering_schedules import (
+    SteeringSchedule,
+    build_constant_steering_schedule,
+)
+from backend.src.codre.repair_signatures import choose_accepted_schedule
 from backend.src.control.contracts import ControlState, Detector, Mode, RepairChoice
 from backend.src.control.model import TrajectoryModel
 from backend.src.control.signatures import (
     evaluate_signature,
-    mix_signatures,
     score_signature,
     signature_distances,
-)
-from backend.src.repair.steering import (
-    SteeringSchedule,
-    build_constant_steering_schedule,
 )
 
 
@@ -25,23 +25,20 @@ def choose_schedule(
     schedules: Sequence[SteeringSchedule],
     check_deadline: Callable[[], None] = lambda: None,
 ) -> RepairChoice:
-    """Evaluate every finite candidate: no monotonicity or interpolation of scores."""
-    if not 1 <= len(schedules) <= 10000:
-        raise ValueError("Schedule grid must contain 1..10000 candidates")
-    feasible = []
-    for index, schedule in enumerate(schedules):
-        check_deadline()
-        signature = mix_signatures(nominal, anchor, detector.probes.times, schedule)
-        decision = score_signature(signature, detector)
-        if not decision.flagged:
-            feasible.append((schedule.integrate_strength(), index, schedule, decision))
-    if not feasible:
+    """Adapt the common finite search to the trajectory control result contract."""
+    result = choose_accepted_schedule(
+        nominal, anchor, detector.probes.times, schedules,
+        lambda signature: score_signature(signature, detector),
+        lambda decision: not decision.flagged,
+        check_deadline,
+    )
+    if result is None:
         return RepairChoice(
             "repair_infeasible",
             build_constant_steering_schedule(),
             evaluated=len(schedules),
         )
-    _, _, schedule, decision = min(feasible, key=lambda entry: entry[:2])
+    schedule, decision = result
     return RepairChoice(
         "repaired", schedule, decision=decision, evaluated=len(schedules)
     )

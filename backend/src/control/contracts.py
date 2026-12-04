@@ -10,9 +10,9 @@ from typing import Literal
 
 import numpy as np
 
+from backend.src.codre.build_steering_schedules import SteeringSchedule
 from backend.src.mpc.geometry import Obstacle, frozen_array
 from backend.src.mpc.solver import TrackingResult
-from backend.src.repair.steering import SteeringSchedule
 
 Mode = Literal["nominal", "safe_only", "joint", "repaired"]
 SPLITS = ("reference", "detector_calibration", "output_calibration", "test")

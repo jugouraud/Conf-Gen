@@ -15,11 +15,16 @@ from torch import nn
 
 from backend.src.common.storage import calculate_file_sha256, write_json
 from backend.src.trajectory_flow.data import FlowExample, PreparedTraining
+from backend.src.trajectory_flow.dynamic_loss import PENALTY_NAMES, DynamicLoss
 from backend.src.trajectory_flow.focused_loss import (
     LossGeometry,
     focused_losses,
     prepare_loss_geometry,
     rollout_losses,
+)
+from backend.src.trajectory_flow.local_sdf_model import (
+    SDFArchitecture,
+    SDFTrajectoryFlowModel,
 )
 from backend.src.trajectory_flow.model import FlowArchitecture, TrajectoryFlowModel
 
@@ -54,12 +59,24 @@ class TrainingSettings:
     rollout_clearance_weight: float = 0.0
     rollout_steps: int = 8
     rollout_batch_size: int = 2
+    dynamic_weight: float = 0.0
+    dynamic_warmup_epochs: int = 10
+    dynamic_peak_weight: float = 1.0
+    dynamic_speed_weight: float = 1.0
+    dynamic_acceleration_weight: float = 1.0
+    dynamic_steering_weight: float = 1.0
+    dynamic_steering_rate_weight: float = 1.0
+    dynamic_total_acceleration_weight: float = 1.0
+    dynamic_forward_speed_weight: float = 1.0
+    dynamic_initial_velocity_weight: float = 1.0
+    dynamic_initial_steering_weight: float = 1.0
 
     def __post_init__(self) -> None:
         if any(type(value) is not int or not low <= value <= high for value, low, high in (
             (self.seed, 0, 2**32 - 1), (self.epochs, 1, 100000),
             (self.batch_size, 1, 4096), (self.patience, 1, 100000),
             (self.threads, 1, 32),
+            (self.dynamic_warmup_epochs, 0, 100000),
             (self.rollout_steps, 1, 32),
             (self.rollout_batch_size, 1, 256),
         )):
@@ -79,6 +96,12 @@ class TrainingSettings:
             (self.rollout_clearance_weight, 0.0, 1000.0),
         )):
             raise ValueError("Invalid learning rate/dropout/gradient settings")
+        for name in ("dynamic_weight", "dynamic_peak_weight", *(
+            "dynamic_" + name + "_weight" for name in PENALTY_NAMES
+        )):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, (float, int)) or not np.isfinite(value) or not 0 <= value <= 1000:
+                raise ValueError(f"Invalid {name}")
         if (self.rollout_focus_weight or self.rollout_clearance_weight) and (
             self.rollout_steps * min(self.rollout_batch_size, self.batch_size) > 256
         ):
@@ -98,8 +121,10 @@ def _batch_loss(
     settings: TrainingSettings,
     *,
     training: bool,
+    dynamics: DynamicLoss | None = None,
+    dynamic_scale: float = 1.0,
 ) -> tuple[torch.Tensor, ...]:
-    """FM plus conditioned-only obstacle-local geometric regularization."""
+    """FM with optional legacy geometry or local-SDF dynamic regularization."""
     device = model.target_mean.device
     x0 = x1.clone()
     # CPU generator explicitly controls the random stream on CPU and GPU.
@@ -138,7 +163,13 @@ def _batch_loss(
             )
             total = (total + settings.rollout_focus_weight * rollout_focus
                      + settings.rollout_clearance_weight * rollout_barrier)
-    return total, fm, focus, barrier, rollout_focus, rollout_barrier
+    pieces = (total, fm, focus, barrier, rollout_focus, rollout_barrier)
+    if settings.dynamic_weight:
+        if dynamics is None:
+            raise ValueError("Dynamic loss requires the frozen local dataset configuration")
+        dynamic, penalties = dynamics(model, xt + (1 - t) * prediction, x1, geometry, rows, settings)
+        pieces = (total + settings.dynamic_weight * dynamic_scale * dynamic, *pieces[1:], dynamic, *penalties)
+    return pieces
 
 
 def _epoch_loss(
@@ -149,11 +180,13 @@ def _epoch_loss(
     settings: TrainingSettings,
     generator: torch.Generator,
     optimizer: torch.optim.Optimizer | None,
+    dynamics: DynamicLoss | None = None,
+    dynamic_scale: float = 1.0,
 ) -> tuple[float, ...]:
     training = optimizer is not None
     model.train(training)
     order = torch.randperm(len(rows), generator=generator).tolist() if training else list(range(len(rows)))
-    weighted, count = np.zeros(6, dtype=np.float64), 0
+    weighted, count = np.zeros(6 + (1 + len(PENALTY_NAMES) if settings.dynamic_weight else 0), dtype=np.float64), 0
     for index in range(0, len(order), settings.batch_size):
         indices = order[index:index + settings.batch_size]
         batch = tuple(rows[j] for j in indices)
@@ -161,7 +194,7 @@ def _epoch_loss(
         local_geometry = geometry.take(indices)
         if training:
             optimizer.zero_grad(set_to_none=True)
-            pieces = _batch_loss(model, batch, targets, local_geometry, generator, settings, training=True)
+            pieces = _batch_loss(model, batch, targets, local_geometry, generator, settings, training=True, dynamics=dynamics, dynamic_scale=dynamic_scale)
             if not bool(torch.isfinite(pieces[0])):
                 raise ValueError("Nonfinite training loss")
             pieces[0].backward()
@@ -169,7 +202,7 @@ def _epoch_loss(
             optimizer.step()
         else:
             with torch.no_grad():
-                pieces = _batch_loss(model, batch, targets, local_geometry, generator, settings, training=False)
+                pieces = _batch_loss(model, batch, targets, local_geometry, generator, settings, training=False, dynamics=dynamics, dynamic_scale=dynamic_scale)
         weighted += np.asarray([float(value.detach()) for value in pieces]) * len(batch)
         count += len(batch)
     return tuple((weighted / count).tolist())
@@ -295,12 +328,18 @@ def run_flow_training(
     output: Path,
     *,
     resume_from: Path | None = None,
+    dynamics: DynamicLoss | None = None,
 ) -> dict:
     """Train or resume one model from the selected expert training split.
 
     Saves a restricted, resumable training state every five epochs. Output owns
     weights.pt (strict safe state_dict), metadata.json and history.json when complete.
     """
+    if settings.dynamic_weight:
+        if not isinstance(architecture, SDFArchitecture) or dynamics is None:
+            raise ValueError("Dynamic regularization is restricted to configured local SDF training")
+        if (dynamics.config.dataset.horizon, dynamics.config.dataset.dt) != (architecture.horizon, architecture.dt):
+            raise ValueError("Dynamic loss physical indexing differs from architecture")
     if (architecture.horizon, architecture.dt) != (prepared.horizon, prepared.dt):
         raise ValueError("Architecture differs from expert physical indexing")
     if resume_from is not None and not resume_from.is_file():
@@ -325,17 +364,32 @@ def run_flow_training(
     })
     source_dir = Path(__file__).parent
     source_names = ("model.py", "data.py", "train.py", "sample.py", "representation.py", "focused_loss.py")
+    sdf = isinstance(architecture, SDFArchitecture)
+    if sdf:
+        if any((settings.focus_weight, settings.clearance_weight,
+                settings.rollout_focus_weight, settings.rollout_clearance_weight)):
+            raise ValueError("SDF training requires the nominal flow-matching objective")
+        source_names += ("local_sdf_model.py", "generate_local_scenes.py",
+                         "read_local_dataset.py", "local_dataset_config.py", "format_local_dataset.py")
+    if settings.dynamic_weight:
+        source_names += ("dynamic_loss.py",)
     fingerprints = {name: calculate_file_sha256(source_dir / name) for name in source_names}
     resume_fingerprint = _resume_fingerprint(
         prepared, architecture, settings, fingerprints
     )
+    if settings.dynamic_weight:
+        resume_fingerprint = hashlib.sha256((resume_fingerprint + json.dumps({
+            "config": asdict(dynamics.config), "velocity_tolerance": dynamics.velocity_tolerance,
+            "steering_tolerance": dynamics.steering_tolerance,
+        }, sort_keys=True)).encode()).hexdigest()
     torch.set_num_threads(settings.threads)
     torch.manual_seed(settings.seed)
     np.random.seed(settings.seed)
     random.seed(settings.seed)
     if any(row.track != architecture.track for row in (*prepared.fit, *prepared.validation)):
         raise ValueError("Training scene track differs from model fixed-track geometry")
-    model = TrajectoryFlowModel(architecture, prepared.guidance).to(settings.device)
+    model_type = SDFTrajectoryFlowModel if sdf else TrajectoryFlowModel
+    model = model_type(architecture, prepared.guidance).to(settings.device)
     model.set_normalization(
         np.stack([row.target for row in prepared.fit]),
         [row.context for row in prepared.fit],
@@ -411,20 +465,21 @@ def run_flow_training(
         flush=True,
     )
     for epoch in (() if resume_early_stopped else range(start_epoch + 1, settings.epochs + 1)):
+        dynamic_scale = min(1.0, epoch / max(1, settings.dynamic_warmup_epochs))
         (train_total, train_mse, train_focus, train_clearance,
-         train_rollout_focus, train_rollout_clearance) = _epoch_loss(
-            model, prepared.fit, fit_latents, fit_geometry, settings, generator, optimizer
+         train_rollout_focus, train_rollout_clearance, *train_dynamic) = _epoch_loss(
+            model, prepared.fit, fit_latents, fit_geometry, settings, generator, optimizer, dynamics, dynamic_scale
         )
         # The same held-out (x0,t) stream each epoch makes selection comparable.
         validation_generator = torch.Generator(device="cpu").manual_seed(settings.seed + 2)
         (validation_total, validation_mse, validation_focus, validation_clearance,
-         validation_rollout_focus, validation_rollout_clearance) = _epoch_loss(
+         validation_rollout_focus, validation_rollout_clearance, *validation_dynamic) = _epoch_loss(
             model, prepared.validation, validation_latents, validation_geometry,
-            settings, validation_generator, None,
+            settings, validation_generator, None, dynamics, 1.0,
         )
         if not all(np.isfinite(value) for value in (
             validation_total, validation_mse, validation_focus, validation_clearance,
-            validation_rollout_focus, validation_rollout_clearance
+            validation_rollout_focus, validation_rollout_clearance, *validation_dynamic
         )):
             raise ValueError("Nonfinite held-out flow loss")
         history.append({
@@ -437,6 +492,11 @@ def run_flow_training(
             "train_rollout_clearance_m2": train_rollout_clearance,
             "validation_rollout_clearance_m2": validation_rollout_clearance,
         })
+        if settings.dynamic_weight:
+            history[-1]["dynamic_weight_effective"] = settings.dynamic_weight * dynamic_scale
+            for split, values in (("train", train_dynamic), ("validation", validation_dynamic)):
+                history[-1].update({split + "_dynamic_" + name: value for name, value in
+                                    zip(("loss", *PENALTY_NAMES), values, strict=True)})
         if validation_total < best_loss - 1e-8:
             best_loss, best_mse, best_epoch, stale = validation_total, validation_mse, epoch, 0
             best_state = {key: value.detach().cpu().clone() for key, value in model.state_dict().items()}
@@ -539,6 +599,7 @@ def run_flow_training(
         "epochs_run": len(history),
         "flow_coupling": "endpoints fixed; spline q0~N(0,I), t~U(0,1), qt=(1-t)*q0+t*q1, u=q1-q0; G=0",
         "geometric_objective": (
+            "nominal flow matching; optional training-only bicycle derivative penalties" if sdf else
             "conditioned one-step clean estimate; local path MSE and risk-window "
             "swept clearance; optional differentiable Heun rollout on a seeded "
             "conditioned subset with the same local losses"
@@ -547,6 +608,11 @@ def run_flow_training(
         "source_sha256": fingerprints,
         "torch_version": torch.__version__,
     }
+    if settings.dynamic_weight:
+        metadata["dynamic_config"] = asdict(dynamics.config)
+        metadata["dynamic_initial_tolerances"] = {
+            "velocity": dynamics.velocity_tolerance, "steering": dynamics.steering_tolerance,
+        }
     # Full metadata is written last, acting as a completion marker.
     write_json(output / "history.json", history)
     write_json(output / "metadata.json", metadata)
@@ -594,7 +660,13 @@ def load_flow_checkpoint(directory: Path, *, expected_sha256: str, device: str =
     expected_sources = old_sources | {"focused_loss.py"}
     # data.py, train.py and focused_loss.py do not participate in frozen inference.
     runtime_sources = {"model.py", "sample.py", "representation.py"}
-    if set(fingerprints) not in (old_sources, expected_sources) or any(
+    sdf = "grid" in metadata["architecture"]
+    if sdf:
+        runtime_sources |= {"local_sdf_model.py", "generate_local_scenes.py"}
+        expected_sources |= {"local_sdf_model.py", "generate_local_scenes.py",
+                             "read_local_dataset.py", "local_dataset_config.py", "format_local_dataset.py"}
+    allowed_sources = (expected_sources, expected_sources | {"dynamic_loss.py"}) if sdf else (old_sources, expected_sources)
+    if set(fingerprints) not in allowed_sources or any(
         calculate_file_sha256(source_dir / name) != fingerprints[name]
         for name in runtime_sources
     ):
@@ -605,8 +677,10 @@ def load_flow_checkpoint(directory: Path, *, expected_sha256: str, device: str =
     }, sort_keys=True).encode()).hexdigest()
     if metadata.get("model_revision") != revision:
         raise ValueError("Model revision mismatch")
-    model = TrajectoryFlowModel(
-        FlowArchitecture(**metadata["architecture"]), metadata["guidance"], revision=revision
+    architecture_type = SDFArchitecture if sdf else FlowArchitecture
+    model_type = SDFTrajectoryFlowModel if sdf else TrajectoryFlowModel
+    model = model_type(
+        architecture_type(**metadata["architecture"]), metadata["guidance"], revision=revision
     )
     model.load_state_dict(torch.load(weights, map_location="cpu", weights_only=True), strict=True)
     model.to(device).freeze(revision)

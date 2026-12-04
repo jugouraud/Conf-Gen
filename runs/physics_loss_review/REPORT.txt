@@ -1,0 +1,99 @@
+Physics-aware flow-matching loss: incremental review
+Date: 2026-12-04 (Europe/Zurich)
+
+Scope: optional training-only loss; original dataset, representation, decoder
+semantics, sampler, safety validator, probes and downstream repair are unchanged.
+Patch base: the user's working tree captured before these edits, not git HEAD.
+All changed lines are included below; unchanged lines outside hunks are omitted.
+Unified @@ headers identify the original and resulting hunk ranges.
+
+Validation: 32 relevant tests passed; final 12 dynamic tests passed again after
+the evaluation identity correction and explicit initial-steering assertion.
+Ruff passed on all seven changed Python files. Pre-change trainer comparison:
+two zero-weight batches had bitwise-identical six losses and RNG states.
+Existing pre-change local SDF checkpoint loaded successfully.
+Tests ran in isolated Windows .venv-physics; the WSL .venv was restored via uv.
+
+Matched experiment: existing 20,000 fit / 4,000 validation targets; width 256,
+depth 4, context 128, batch 32, seed 20261204; CPU; 10 epochs per model.
+No early stopping before the fixed budget. Each model selects its best
+held-out objective checkpoint; combined validation uses full lambda.
+Evaluation: 8 validation scenes (4 mirrored geometry families), seeds
+101/202/303, 24 original paths per model, unchanged Heun sampler at 32 steps.
+Pair search: 18 fixed-seed searches per model using unchanged search budgets.
+This small development experiment is not converged training or reserved-test
+evidence. Dense physical peaks are estimates, not conservative certificates.
+
+Comparison: lambda=.01, warm-up 5 epochs, mean + max penalties.
+Metric                                  FM-only        Combined
+Dynamic feasibility rate                           0               0
+Witnessed collision rate                         0.5        0.833333
+Indeterminate collision rate               0.0833333        0.166667
+Mean pairwise XY RMS diversity [m]           0.55214        0.564977
+acceleration violation rate                        1               1
+speed violation rate                               1               1
+steering violation rate                            1               1
+steering_rate violation rate                       1               1
+FM-only pair yield: 0/18; 248 generated candidates.
+FM-only peak distributions: p50 / p90 / p95 / p99 / max
+  speed_mps: 5.60278 / 6.28359 / 6.33348 / 6.60995 / 6.6914
+  steering_rad: 1.56657 / 1.56864 / 1.56974 / 1.57043 / 1.57059
+  steering_rate_radps: 66.6399 / 125.73 / 141.684 / 239.003 / 267.675
+  tangential_acceleration_mps2: 53.6493 / 62.491 / 63.3475 / 63.7016 / 63.7705
+Combined pair yield: 0/18; 192 generated candidates.
+Combined peak distributions: p50 / p90 / p95 / p99 / max
+  speed_mps: 13.3349 / 16.3199 / 16.3696 / 16.6712 / 16.7604
+  steering_rad: 1.56923 / 1.57053 / 1.57057 / 1.57071 / 1.57075
+  steering_rate_radps: 103.653 / 277.965 / 299.665 / 468.847 / 518.542
+  tangential_acceleration_mps2: 158.8 / 178.959 / 180.21 / 181.312 / 181.582
+
+Comparison: lambda=1e-6, warm-up 5 epochs, mean + max penalties.
+Metric                                  FM-only        Combined
+Dynamic feasibility rate                           0               0
+Witnessed collision rate                         0.5            0.75
+Indeterminate collision rate               0.0833333       0.0833333
+Mean pairwise XY RMS diversity [m]           0.55214        0.670034
+acceleration violation rate                        1               1
+speed violation rate                               1               1
+steering violation rate                            1               1
+steering_rate violation rate                       1               1
+FM-only pair yield: 0/18; 248 generated candidates.
+FM-only peak distributions: p50 / p90 / p95 / p99 / max
+  speed_mps: 5.60278 / 6.28359 / 6.33348 / 6.60995 / 6.6914
+  steering_rad: 1.56657 / 1.56864 / 1.56974 / 1.57043 / 1.57059
+  steering_rate_radps: 66.6399 / 125.73 / 141.684 / 239.003 / 267.675
+  tangential_acceleration_mps2: 53.6493 / 62.491 / 63.3475 / 63.7016 / 63.7705
+Combined pair yield: 0/18; 248 generated candidates.
+Combined peak distributions: p50 / p90 / p95 / p99 / max
+  speed_mps: 9.43065 / 9.99157 / 10.128 / 10.3491 / 10.4091
+  steering_rad: 1.56922 / 1.57048 / 1.57058 / 1.57067 / 1.5707
+  steering_rate_radps: 101.232 / 408.284 / 622.409 / 662.306 / 664.461
+  tangential_acceleration_mps2: 89.8918 / 118.067 / 118.581 / 118.715 / 118.729
+
+Interpretation: the .01 run worsened sampled derivative peaks and did not
+improve feasibility or pair yield. It is not a recommended tuned coefficient.
+The 1e-6 follow-up also worsened peaks and did not improve feasibility/yield.
+Neither tested coefficient is recommended from these short-budget results.
+Default dynamic_weight remains zero; longer-budget validation/tuning is needed.
+Collision rate is measured independently, without a collision training term.
+No broad safety or generalization improvement is established by this budget.
+
+Limitations: dense training penalties can miss between-sample extrema; the
+validator's Bernstein steering-rate bound is stricter than exact delta-dot.
+The minimum-speed term remains active where curvature denominators are floored.
+Low-speed curvature/rate conditioning can dominate training; tune on development
+data and retain the unchanged validator as the acceptance criterion.
+
+Commands: see backend/experiments/local_sdf_training/README.md. Exact executed
+configs, model histories, raw per-trajectory metrics and logs accompany this
+report in runs/physics_loss_review. comparison*.json includes all peak quantiles.
+
+Policies: CORE.CODE1-7; CORE.WORK1-8; CORE.TEST1/3/5/6/10; CORE.INPUT1/6;
+CORE.ARCH3/5/8; BE.WORK9/11; BE.CODE5/8; BE.DOMAIN5/8.
+Reduction review: one training physics module and one development comparison
+entrypoint are needed for this objective and its requested validation. No new
+runtime dependency, inference state, service, cache or dataset mutation.
+Efficiency review: derivative operators are built once; path-dependent work
+is batched Torch. No measured acceleration or performance gain is claimed.
+
+Incremental patch SHA256: d1ea0bda0a78bb29f4eb48474e7df5b9bced607e4b273d0befad679521cc2f9a

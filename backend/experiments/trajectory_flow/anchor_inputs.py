@@ -17,10 +17,10 @@ from backend.experiments.trajectory_flow.obstacle_free_safe_bank import (
     _read_batch,
 )
 from backend.src.common.storage import calculate_file_sha256
+from backend.src.codre.select_anchors import AnchorBank, build_anchor_bank
 from backend.src.control.contracts import ProbeBank
 from backend.src.expert.storage import publish_record, read_record
 from backend.src.expert.track import TrackSpec
-from backend.src.trajectory_flow.adaptive_anchors import AnchorBank, build_anchor_bank
 from backend.src.trajectory_flow.train import load_flow_checkpoint
 from backend.src.trajectory_flow.trajectory_signatures import signature_nodes
 

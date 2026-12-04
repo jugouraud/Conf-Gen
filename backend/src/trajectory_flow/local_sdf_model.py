@@ -1,0 +1,98 @@
+"""SDF-conditioned variant of the existing endpoint-anchored flow model."""
+
+from dataclasses import dataclass, field
+from typing import Mapping, Sequence
+
+import numpy as np
+import torch
+from torch import nn
+
+from backend.src.control.contracts import Context
+from backend.src.trajectory_flow.generate_local_scenes import Grid
+from backend.src.trajectory_flow.model import FlowArchitecture, TrajectoryFlowModel, ego_features
+
+NOMINAL_GUIDANCE = {"nominal": {"side": 0, "speed_scale": 1.0, "obstacle_index": 0}}
+
+
+@dataclass(frozen=True, kw_only=True)
+class LocalSDFContext(Context):
+    """Local origin and heading are zero; initial steering is zero by construction.
+
+    Legacy `features` holds (vx,vy,xmin,xmax,ymin,ymax); the actual conditioning
+    adds a read-only, signed SDF grid in metres. No scene ID or strategy enters
+    the neural encoder. World pose is deliberately kept outside model inputs.
+    """
+    sdf: np.ndarray = field(repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        array = np.asarray(self.sdf, dtype=np.float32)
+        if array.ndim != 2 or not array.size or not np.isfinite(array).all():
+            raise ValueError("Expected finite local SDF grid")
+        object.__setattr__(self, "sdf", np.frombuffer(array.tobytes(), dtype=np.float32).reshape(array.shape))
+        if (self.state != (0., 0.) or self.obstacles or len(self.features) != 6
+                or self.features[0] <= 0 or self.features[1] != 0):
+            raise ValueError("Local initial state must have zero pose, positive forward speed and no obstacle-list input")
+
+
+def make_local_context(scene_id: str, goal: np.ndarray, speed: float, sdf: np.ndarray,
+                       grid: Grid, horizon: int, dt: float) -> LocalSDFContext:
+    """Build the same condition for a generated scene or a future live adapter."""
+    return LocalSDFContext(episode=scene_id, k=0, state=(0., 0.), goal=tuple(goal),
+                           obstacles=(), dt=dt, horizon=horizon,
+                           compatibility=f"local-sdf-bicycle-xy-H{horizon}-dt{dt:.8g}",
+                           features=(speed, 0., grid.x_min, grid.x_max, grid.y_min, grid.y_max), sdf=sdf)
+
+
+@dataclass(frozen=True)
+class SDFArchitecture(FlowArchitecture):
+    grid: Grid | dict = field(default_factory=Grid)
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if self.track is not None or self.knots != self.horizon - 1:
+            raise ValueError("SDF model uses no fixed track and one residual per interior waypoint")
+        if isinstance(self.grid, dict):
+            object.__setattr__(self, "grid", Grid(**self.grid))
+        if not isinstance(self.grid, Grid):
+            raise ValueError("Invalid SDF architecture grid")
+
+
+class SDFTrajectoryFlowModel(TrajectoryFlowModel):
+    """Same flow/sampler ABI, full-resolution SDF encoder instead of obstacle pooling.
+
+    Inherited normalization/codec exactly reconstruct the physical target nodes
+    (all interior knots retained). The old model source and weights are unchanged.
+    """
+
+    def __init__(self, architecture: SDFArchitecture, guidance: Mapping[str, Mapping[str, object]],
+                 *, revision: str = "untrained-local-sdf-flow-v1") -> None:
+        if dict(guidance) != NOMINAL_GUIDANCE:
+            raise ValueError("Local nominal training must not use side/safety guidance labels")
+        super().__init__(architecture, guidance, revision=revision)
+        del self.obstacle_net
+        grid, width = architecture.grid, architecture.context_width
+        self.sdf_net = nn.Sequential(nn.Linear(grid.rows * grid.cols, width), nn.SiLU(), nn.Linear(width, width))
+
+    def encode(self, obs: Context) -> LocalSDFContext:
+        if not isinstance(obs, LocalSDFContext):
+            raise ValueError("SDF model requires a vehicle-centred SDF context")
+        super().encode(obs)
+        grid = self.architecture.grid
+        if (obs.sdf.shape != (grid.rows, grid.cols)
+                or np.max(np.abs(obs.sdf)) > grid.clip + 1e-6
+                or not np.allclose(obs.features[2:], [grid.x_min, grid.x_max, grid.y_min, grid.y_max], rtol=0, atol=1e-9)):
+            raise ValueError("Context grid differs from frozen SDF model geometry")
+        return obs
+
+    def _embedded_condition(self, contexts: Sequence[Context], names: Sequence[str]):
+        if len(contexts) != len(names) or not len(contexts) or any(name != "nominal" for name in names):
+            raise ValueError("Expected a nonempty nominal context batch")
+        encoded = [self.encode(c) for c in contexts]
+        ego = self.target_mean.new_tensor(np.stack([ego_features(c) for c in encoded]))
+        ego = (ego - self.ego_mean) / self.ego_scale
+        sdf = self.target_mean.new_tensor(np.stack([c.sdf for c in encoded])).flatten(1)
+        pooled = self.sdf_net(sdf / self.architecture.grid.clip)
+        # The fixed catalogue descriptor is constant, not a behaviour or safety label.
+        guide = self.target_mean.new_tensor([0., 1., 0., 0., 0.]).expand(len(contexts), -1)
+        return self.scene_net(torch.cat((ego, pooled), dim=-1)), self.guidance_net(guide)

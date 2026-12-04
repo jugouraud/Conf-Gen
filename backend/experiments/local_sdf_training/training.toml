@@ -1,0 +1,24 @@
+[model]
+width = 256
+depth = 4
+context_width = 128
+
+[training]
+seed = 20261204
+epochs = 100
+batch_size = 32
+learning_rate = 0.0005
+weight_decay = 0.0001
+grad_clip = 1.0
+# Experimental opt-in; short-budget comparisons did not show an improvement.
+dynamic_weight = 0.000001
+dynamic_warmup_epochs = 10
+unconditional_probability = 0.15
+patience = 20
+threads = 2
+device = "cpu"
+focus_weight = 0.0
+clearance_weight = 0.0
+rollout_focus_weight = 0.0
+rollout_clearance_weight = 0.0
+# validation_fraction is not used: the dataset has a frozen validation split.

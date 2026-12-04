@@ -89,7 +89,10 @@ def run_online_anchor_benchmark(args):
                   'backend/experiments/trajectory_flow/online_anchor_repair.py',
                   'backend/experiments/trajectory_flow/online_anchor_startup.py',
                   'backend/experiments/trajectory_flow/online_anchor_benchmark.py',
-                  'backend/src/trajectory_flow/resident_anchor_scores.py',
+                  'backend/src/codre/__init__.py',
+                  'backend/src/codre/score_resident_anchors.py',
+                  'backend/src/codre/select_anchors.py',
+                  'backend/src/codre/score_anchor_distances.py',
                   'backend/src/trajectory_flow/prepared_flow.py',
                   'backend/src/trajectory_flow/batched_mixed_steering.py']),
               'scope': 'development scene latency, no safety certificate or closed-loop guarantee'}

@@ -1,0 +1,851 @@
+diff --git a/backend/src/trajectory_flow/dynamic_loss.py b/backend/src/trajectory_flow/dynamic_loss.py
+--- /dev/null
++++ b/backend/src/trajectory_flow/dynamic_loss.py
+@@ -0,0 +1,87 @@
++"""Training-only bicycle penalties on the validator's not-a-knot XY spline.
++
++Dense derivative samples are a differentiable surrogate, not the validator's
++conservative Bernstein certificate. No collision geometry enters this module.
++"""
++
++import numpy as np
++import torch
++from scipy.interpolate import CubicSpline
++
++from backend.src.trajectory_flow.local_dataset_config import LocalDatasetConfig
++
++PENALTY_NAMES = ("speed", "acceleration", "steering", "steering_rate",
++                 "total_acceleration", "forward_speed", "initial_velocity", "initial_steering")
++
++
++def violation(value: torch.Tensor, bound: float) -> torch.Tensor:
++    return torch.relu(value.abs() / bound - 1).square()
++
++
++class DynamicLoss:
++    """Fixed physical derivative operators; all path-dependent work stays in Torch."""
++
++    def __init__(self, config: LocalDatasetConfig, *, device: torch.device,
++                 velocity_tolerance: float, steering_tolerance: float):
++        self.config = config
++        self.velocity_tolerance = velocity_tolerance
++        self.steering_tolerance = steering_tolerance
++        data = config.dataset
++        times = np.arange(data.horizon + 1) * data.dt
++        spline = CubicSpline(times, np.eye(len(times)), axis=0)
++        # Include both sides of every knot: cubic jerk is discontinuous there.
++        samples = (times[:-1, None] + data.dt * np.linspace(0, 1, config.vehicle.substeps + 1)).ravel()
++        samples = np.where(np.isin(samples, times[1:]), np.nextafter(samples, -np.inf), samples)
++        samples = np.sort(np.r_[samples, times])
++        self.operators = tuple(torch.tensor(spline(samples, order), dtype=torch.float64,
++                                            device=device) for order in (1, 2, 3))
++
++    def derivatives(self, path: torch.Tensor) -> tuple[torch.Tensor, ...]:
++        # Double precision protects cancellation in high-order physical derivatives.
++        velocity, acceleration, jerk = (operator @ path.double() for operator in self.operators)
++        speed2 = velocity.square().sum(-1)
++        speed = torch.linalg.vector_norm(velocity, dim=-1)
++        denominator = speed2.clamp_min(1e-12)
++        dot = (velocity * acceleration).sum(-1)
++        cross = velocity[..., 0] * acceleration[..., 1] - velocity[..., 1] * acceleration[..., 0]
++        cross_jerk = velocity[..., 0] * jerk[..., 1] - velocity[..., 1] * jerk[..., 0]
++        curvature = cross / denominator.pow(1.5)
++        curvature_rate = (cross_jerk * speed2 - 3 * cross * dot) / denominator.pow(2.5)
++        wheelbase = self.config.vehicle.wheelbase
++        steering = torch.atan(wheelbase * curvature)
++        rate = wheelbase * curvature_rate / (1 + (wheelbase * curvature).square())
++        return speed, dot / denominator.sqrt(), steering, rate, velocity, acceleration
++
++    def penalties(self, path: torch.Tensor, initial_speed: torch.Tensor,
++                  peak_weight: float) -> tuple[torch.Tensor, ...]:
++        speed, acceleration, steering, rate, velocity, vector_acc = self.derivatives(path)
++        vehicle = self.config.vehicle
++        max_acc = min(vehicle.max_acceleration, -vehicle.input_lower[0], vehicle.input_upper[0])
++        max_steer = min(vehicle.max_steering, -vehicle.state_lower[4], vehicle.state_upper[4])
++        max_rate = min(vehicle.max_steering_rate, -vehicle.input_lower[1], vehicle.input_upper[1])
++        minimum = max(self.config.dataset.minimum_speed, vehicle.state_lower[3])
++        initial = torch.stack((initial_speed, torch.zeros_like(initial_speed)), -1)
++        values = (
++            violation(speed, min(vehicle.max_speed, vehicle.state_upper[3])),
++            violation(acceleration, max_acc), violation(steering, max_steer), violation(rate, max_rate),
++            violation(torch.linalg.vector_norm(vector_acc, dim=-1), max_acc),
++            # Do not mask low-speed points. The forward component supplies a
++            # useful gradient even at a stationary or backwards path.
++            torch.relu(1 - speed / minimum).square() + torch.relu(1 - velocity[..., 0] / minimum).square(),
++            violation(torch.linalg.vector_norm(velocity[:, :1] - initial[:, None], dim=-1),
++                      self.velocity_tolerance),
++            violation(steering[:, :1], self.steering_tolerance),
++        )
++        return tuple((value.mean(1) + peak_weight * value.amax(1)).mean() for value in values)
++
++    def __call__(self, model, clean, target, geometry, rows, settings):
++        # Reuse the existing affine decoder and fit-only normalization exactly.
++        # Endpoints are fixed by the flow; target + decoded coefficient delta
++        # includes its baseline and mean without calling the detached decoder.
++        delta = (clean[:, 4:] - target[:, 4:]).reshape(-1, model.codec.knots, 2) * model.target_scale
++        path = geometry.decoded_targets + torch.einsum("hk,bkc->bhc", geometry.basis, delta)
++        initial = path.new_tensor([row.context.features[0] for row in rows])
++        penalties = self.penalties(path, initial, settings.dynamic_peak_weight)
++        total = sum(getattr(settings, "dynamic_" + name + "_weight") * value
++                    for name, value in zip(PENALTY_NAMES, penalties, strict=True))
++        return total, penalties
+diff --git a/backend/src/trajectory_flow/train.py b/backend/src/trajectory_flow/train.py
+--- a/backend/src/trajectory_flow/train.py
++++ b/backend/src/trajectory_flow/train.py
+@@ -15,13 +15,17 @@
+ 
+ from backend.src.common.storage import calculate_file_sha256, write_json
+ from backend.src.trajectory_flow.data import FlowExample, PreparedTraining
++from backend.src.trajectory_flow.dynamic_loss import PENALTY_NAMES, DynamicLoss
+ from backend.src.trajectory_flow.focused_loss import (
+     LossGeometry,
+     focused_losses,
+     prepare_loss_geometry,
+     rollout_losses,
+ )
+-from backend.src.trajectory_flow.local_sdf_model import SDFArchitecture, SDFTrajectoryFlowModel
++from backend.src.trajectory_flow.local_sdf_model import (
++    SDFArchitecture,
++    SDFTrajectoryFlowModel,
++)
+ from backend.src.trajectory_flow.model import FlowArchitecture, TrajectoryFlowModel
+ 
+ MAX_CHECKPOINT_METADATA_BYTES = 12*1024 * 1024
+@@ -55,12 +59,24 @@
+     rollout_clearance_weight: float = 0.0
+     rollout_steps: int = 8
+     rollout_batch_size: int = 2
++    dynamic_weight: float = 0.0
++    dynamic_warmup_epochs: int = 10
++    dynamic_peak_weight: float = 1.0
++    dynamic_speed_weight: float = 1.0
++    dynamic_acceleration_weight: float = 1.0
++    dynamic_steering_weight: float = 1.0
++    dynamic_steering_rate_weight: float = 1.0
++    dynamic_total_acceleration_weight: float = 1.0
++    dynamic_forward_speed_weight: float = 1.0
++    dynamic_initial_velocity_weight: float = 1.0
++    dynamic_initial_steering_weight: float = 1.0
+ 
+     def __post_init__(self) -> None:
+         if any(type(value) is not int or not low <= value <= high for value, low, high in (
+             (self.seed, 0, 2**32 - 1), (self.epochs, 1, 100000),
+             (self.batch_size, 1, 4096), (self.patience, 1, 100000),
+             (self.threads, 1, 32),
++            (self.dynamic_warmup_epochs, 0, 100000),
+             (self.rollout_steps, 1, 32),
+             (self.rollout_batch_size, 1, 256),
+         )):
+@@ -80,6 +96,12 @@
+             (self.rollout_clearance_weight, 0.0, 1000.0),
+         )):
+             raise ValueError("Invalid learning rate/dropout/gradient settings")
++        for name in ("dynamic_weight", "dynamic_peak_weight", *(
++            "dynamic_" + name + "_weight" for name in PENALTY_NAMES
++        )):
++            value = getattr(self, name)
++            if isinstance(value, bool) or not isinstance(value, (float, int)) or not np.isfinite(value) or not 0 <= value <= 1000:
++                raise ValueError(f"Invalid {name}")
+         if (self.rollout_focus_weight or self.rollout_clearance_weight) and (
+             self.rollout_steps * min(self.rollout_batch_size, self.batch_size) > 256
+         ):
+@@ -99,8 +121,10 @@
+     settings: TrainingSettings,
+     *,
+     training: bool,
++    dynamics: DynamicLoss | None = None,
++    dynamic_scale: float = 1.0,
+ ) -> tuple[torch.Tensor, ...]:
+-    """FM plus conditioned-only obstacle-local geometric regularization."""
++    """FM with optional legacy geometry or local-SDF dynamic regularization."""
+     device = model.target_mean.device
+     x0 = x1.clone()
+     # CPU generator explicitly controls the random stream on CPU and GPU.
+@@ -139,7 +163,13 @@
+             )
+             total = (total + settings.rollout_focus_weight * rollout_focus
+                      + settings.rollout_clearance_weight * rollout_barrier)
+-    return total, fm, focus, barrier, rollout_focus, rollout_barrier
++    pieces = (total, fm, focus, barrier, rollout_focus, rollout_barrier)
++    if settings.dynamic_weight:
++        if dynamics is None:
++            raise ValueError("Dynamic loss requires the frozen local dataset configuration")
++        dynamic, penalties = dynamics(model, xt + (1 - t) * prediction, x1, geometry, rows, settings)
++        pieces = (total + settings.dynamic_weight * dynamic_scale * dynamic, *pieces[1:], dynamic, *penalties)
++    return pieces
+ 
+ 
+ def _epoch_loss(
+@@ -150,11 +180,13 @@
+     settings: TrainingSettings,
+     generator: torch.Generator,
+     optimizer: torch.optim.Optimizer | None,
++    dynamics: DynamicLoss | None = None,
++    dynamic_scale: float = 1.0,
+ ) -> tuple[float, ...]:
+     training = optimizer is not None
+     model.train(training)
+     order = torch.randperm(len(rows), generator=generator).tolist() if training else list(range(len(rows)))
+-    weighted, count = np.zeros(6, dtype=np.float64), 0
++    weighted, count = np.zeros(6 + (1 + len(PENALTY_NAMES) if settings.dynamic_weight else 0), dtype=np.float64), 0
+     for index in range(0, len(order), settings.batch_size):
+         indices = order[index:index + settings.batch_size]
+         batch = tuple(rows[j] for j in indices)
+@@ -162,7 +194,7 @@
+         local_geometry = geometry.take(indices)
+         if training:
+             optimizer.zero_grad(set_to_none=True)
+-            pieces = _batch_loss(model, batch, targets, local_geometry, generator, settings, training=True)
++            pieces = _batch_loss(model, batch, targets, local_geometry, generator, settings, training=True, dynamics=dynamics, dynamic_scale=dynamic_scale)
+             if not bool(torch.isfinite(pieces[0])):
+                 raise ValueError("Nonfinite training loss")
+             pieces[0].backward()
+@@ -170,7 +202,7 @@
+             optimizer.step()
+         else:
+             with torch.no_grad():
+-                pieces = _batch_loss(model, batch, targets, local_geometry, generator, settings, training=False)
++                pieces = _batch_loss(model, batch, targets, local_geometry, generator, settings, training=False, dynamics=dynamics, dynamic_scale=dynamic_scale)
+         weighted += np.asarray([float(value.detach()) for value in pieces]) * len(batch)
+         count += len(batch)
+     return tuple((weighted / count).tolist())
+@@ -296,12 +328,18 @@
+     output: Path,
+     *,
+     resume_from: Path | None = None,
++    dynamics: DynamicLoss | None = None,
+ ) -> dict:
+     """Train or resume one model from the selected expert training split.
+ 
+     Saves a restricted, resumable training state every five epochs. Output owns
+     weights.pt (strict safe state_dict), metadata.json and history.json when complete.
+     """
++    if settings.dynamic_weight:
++        if not isinstance(architecture, SDFArchitecture) or dynamics is None:
++            raise ValueError("Dynamic regularization is restricted to configured local SDF training")
++        if (dynamics.config.dataset.horizon, dynamics.config.dataset.dt) != (architecture.horizon, architecture.dt):
++            raise ValueError("Dynamic loss physical indexing differs from architecture")
+     if (architecture.horizon, architecture.dt) != (prepared.horizon, prepared.dt):
+         raise ValueError("Architecture differs from expert physical indexing")
+     if resume_from is not None and not resume_from.is_file():
+@@ -333,10 +371,17 @@
+             raise ValueError("SDF training requires the nominal flow-matching objective")
+         source_names += ("local_sdf_model.py", "generate_local_scenes.py",
+                          "read_local_dataset.py", "local_dataset_config.py", "format_local_dataset.py")
++    if settings.dynamic_weight:
++        source_names += ("dynamic_loss.py",)
+     fingerprints = {name: calculate_file_sha256(source_dir / name) for name in source_names}
+     resume_fingerprint = _resume_fingerprint(
+         prepared, architecture, settings, fingerprints
+     )
++    if settings.dynamic_weight:
++        resume_fingerprint = hashlib.sha256((resume_fingerprint + json.dumps({
++            "config": asdict(dynamics.config), "velocity_tolerance": dynamics.velocity_tolerance,
++            "steering_tolerance": dynamics.steering_tolerance,
++        }, sort_keys=True)).encode()).hexdigest()
+     torch.set_num_threads(settings.threads)
+     torch.manual_seed(settings.seed)
+     np.random.seed(settings.seed)
+@@ -420,20 +465,21 @@
+         flush=True,
+     )
+     for epoch in (() if resume_early_stopped else range(start_epoch + 1, settings.epochs + 1)):
++        dynamic_scale = min(1.0, epoch / max(1, settings.dynamic_warmup_epochs))
+         (train_total, train_mse, train_focus, train_clearance,
+-         train_rollout_focus, train_rollout_clearance) = _epoch_loss(
+-            model, prepared.fit, fit_latents, fit_geometry, settings, generator, optimizer
++         train_rollout_focus, train_rollout_clearance, *train_dynamic) = _epoch_loss(
++            model, prepared.fit, fit_latents, fit_geometry, settings, generator, optimizer, dynamics, dynamic_scale
+         )
+         # The same held-out (x0,t) stream each epoch makes selection comparable.
+         validation_generator = torch.Generator(device="cpu").manual_seed(settings.seed + 2)
+         (validation_total, validation_mse, validation_focus, validation_clearance,
+-         validation_rollout_focus, validation_rollout_clearance) = _epoch_loss(
++         validation_rollout_focus, validation_rollout_clearance, *validation_dynamic) = _epoch_loss(
+             model, prepared.validation, validation_latents, validation_geometry,
+-            settings, validation_generator, None,
++            settings, validation_generator, None, dynamics, 1.0,
+         )
+         if not all(np.isfinite(value) for value in (
+             validation_total, validation_mse, validation_focus, validation_clearance,
+-            validation_rollout_focus, validation_rollout_clearance
++            validation_rollout_focus, validation_rollout_clearance, *validation_dynamic
+         )):
+             raise ValueError("Nonfinite held-out flow loss")
+         history.append({
+@@ -446,6 +492,11 @@
+             "train_rollout_clearance_m2": train_rollout_clearance,
+             "validation_rollout_clearance_m2": validation_rollout_clearance,
+         })
++        if settings.dynamic_weight:
++            history[-1]["dynamic_weight_effective"] = settings.dynamic_weight * dynamic_scale
++            for split, values in (("train", train_dynamic), ("validation", validation_dynamic)):
++                history[-1].update({split + "_dynamic_" + name: value for name, value in
++                                    zip(("loss", *PENALTY_NAMES), values, strict=True)})
+         if validation_total < best_loss - 1e-8:
+             best_loss, best_mse, best_epoch, stale = validation_total, validation_mse, epoch, 0
+             best_state = {key: value.detach().cpu().clone() for key, value in model.state_dict().items()}
+@@ -548,7 +599,7 @@
+         "epochs_run": len(history),
+         "flow_coupling": "endpoints fixed; spline q0~N(0,I), t~U(0,1), qt=(1-t)*q0+t*q1, u=q1-q0; G=0",
+         "geometric_objective": (
+-            "nominal flow matching only; accepted continuous bicycle witnesses" if sdf else
++            "nominal flow matching; optional training-only bicycle derivative penalties" if sdf else
+             "conditioned one-step clean estimate; local path MSE and risk-window "
+             "swept clearance; optional differentiable Heun rollout on a seeded "
+             "conditioned subset with the same local losses"
+@@ -557,6 +608,11 @@
+         "source_sha256": fingerprints,
+         "torch_version": torch.__version__,
+     }
++    if settings.dynamic_weight:
++        metadata["dynamic_config"] = asdict(dynamics.config)
++        metadata["dynamic_initial_tolerances"] = {
++            "velocity": dynamics.velocity_tolerance, "steering": dynamics.steering_tolerance,
++        }
+     # Full metadata is written last, acting as a completion marker.
+     write_json(output / "history.json", history)
+     write_json(output / "metadata.json", metadata)
+@@ -609,7 +665,7 @@
+         runtime_sources |= {"local_sdf_model.py", "generate_local_scenes.py"}
+         expected_sources |= {"local_sdf_model.py", "generate_local_scenes.py",
+                              "read_local_dataset.py", "local_dataset_config.py", "format_local_dataset.py"}
+-    allowed_sources = (expected_sources,) if sdf else (old_sources, expected_sources)
++    allowed_sources = (expected_sources, expected_sources | {"dynamic_loss.py"}) if sdf else (old_sources, expected_sources)
+     if set(fingerprints) not in allowed_sources or any(
+         calculate_file_sha256(source_dir / name) != fingerprints[name]
+         for name in runtime_sources
+diff --git a/backend/experiments/local_sdf_training/train_model.py b/backend/experiments/local_sdf_training/train_model.py
+--- a/backend/experiments/local_sdf_training/train_model.py
++++ b/backend/experiments/local_sdf_training/train_model.py
+@@ -4,11 +4,17 @@
+ import json
+ from pathlib import Path
+ 
++import torch
+ from threadpoolctl import threadpool_limits
+ 
++from backend.experiments.local_sdf_safety.safety_dataset_config import SafetySettings
+ from backend.src.common.storage import read_toml_config
++from backend.src.trajectory_flow.dynamic_loss import DynamicLoss
+ from backend.src.trajectory_flow.local_sdf_model import SDFArchitecture
+-from backend.src.trajectory_flow.read_local_dataset import read_local_metadata, run_local_training_preparation
++from backend.src.trajectory_flow.read_local_dataset import (
++    read_local_metadata,
++    run_local_training_preparation,
++)
+ from backend.src.trajectory_flow.train import TrainingSettings, run_flow_training
+ 
+ 
+@@ -28,10 +34,15 @@
+     settings = TrainingSettings(**cfg["training"])
+     if any((settings.focus_weight, settings.clearance_weight,
+             settings.rollout_focus_weight, settings.rollout_clearance_weight)):
+-        raise ValueError("Legacy circle-only geometry losses do not apply to the unified SDF; use FM-only training")
++        raise ValueError("Legacy circle-only geometry losses do not apply to the unified SDF; disable geometry losses")
++    safety = SafetySettings()
++    dynamics = (DynamicLoss(data, device=torch.device(settings.device),
++                            velocity_tolerance=safety.velocity_tolerance,
++                            steering_tolerance=safety.steering_tolerance)
++                if settings.dynamic_weight else None)
+     with threadpool_limits(limits=settings.threads):
+         prepared = run_local_training_preparation(args.dataset)
+-        trained = run_flow_training(prepared, architecture, settings, args.output, resume_from=args.resume_from)
++        trained = run_flow_training(prepared, architecture, settings, args.output, resume_from=args.resume_from, dynamics=dynamics)
+     trained.pop("model")
+     print(json.dumps(trained, indent=2))
+ 
+diff --git a/backend/experiments/local_sdf_training/compare_objectives.py b/backend/experiments/local_sdf_training/compare_objectives.py
+--- /dev/null
++++ b/backend/experiments/local_sdf_training/compare_objectives.py
+@@ -0,0 +1,190 @@
++"""Compare original sampled paths on held-out validation scenes and fixed seeds."""
++
++import argparse
++import json
++from collections import Counter
++from math import comb
++from pathlib import Path
++
++import numpy as np
++import torch
++from numpy.polynomial import polynomial as poly
++from scipy.interpolate import CubicSpline
++
++from backend.experiments.local_sdf_safety.safety_dataset_config import SafetySettings
++from backend.experiments.local_sdf_safety.sample_safety_pairs import run_pair_search
++from backend.experiments.local_sdf_safety.validate_generated_path import (
++    run_generated_path_validation,
++)
++from backend.src.common.storage import calculate_file_sha256, write_json
++from backend.src.trajectory_flow.generate_local_scenes import (
++    SCENARIOS,
++    EgoFrame,
++    LocalScene,
++)
++from backend.src.trajectory_flow.local_sdf_model import make_local_context
++from backend.src.trajectory_flow.read_local_dataset import (
++    read_local_metadata,
++    read_local_scene,
++    read_scene_manifest,
++)
++from backend.src.trajectory_flow.sample import run_flow_sampling
++from backend.src.trajectory_flow.train import load_flow_checkpoint
++
++
++def _bounds(coef):
++    # Independently reproduce the validator's conservative Bernstein hull for
++    # per-channel reporting; the authoritative feasibility decision stays there.
++    degree = len(coef) - 1
++    bernstein = [sum(coef[k] * comb(j, k) / comb(degree, k) for k in range(j + 1))
++                 for j in range(degree + 1)]
++    guard = 1e-10 * (1 + np.abs(coef).sum())
++    return min(bernstein) - guard, max(bernstein) + guard
++
++
++def _absolute_bound(coef):
++    return max(map(abs, _bounds(coef)))
++
++
++def _dot(a, b):
++    return poly.polyadd(poly.polymul(a[0], b[0]), poly.polymul(a[1], b[1]))
++
++
++def _cross(a, b):
++    return poly.polysub(poly.polymul(a[0], b[1]), poly.polymul(a[1], b[0]))
++
++def derivative_metrics(path, config):
++    """Separate limit flags using the unchanged validator's conservative algebra.
++
++    Dense physical peaks are reported separately; undefined curvature at rest
++    counts as a violation, never as a zero or a dropped sample.
++    """
++    data, vehicle = config.dataset, config.vehicle
++    times = np.arange(data.horizon + 1) * data.dt
++    curve = CubicSpline(times, path, axis=0)
++    limits = [min(vehicle.max_speed, vehicle.state_upper[3]),
++              min(vehicle.max_acceleration, -vehicle.input_lower[0], vehicle.input_upper[0]),
++              min(vehicle.max_steering, -vehicle.state_lower[4], vehicle.state_upper[4]),
++              min(vehicle.max_steering_rate, -vehicle.input_lower[1], vehicle.input_upper[1])]
++    flags = np.zeros(4, dtype=bool)
++    for i in range(data.horizon):
++        p = curve.c[::-1, i, :].T * data.dt ** np.arange(4)
++        v = [poly.polyder(c) / data.dt for c in p]
++        a = [poly.polyder(c) / data.dt for c in v]
++        j = [poly.polyder(c) / data.dt for c in a]
++        lo, hi = _bounds(_dot(v, v))
++        flags[0] |= hi > limits[0]**2 or lo <= max(data.minimum_speed, vehicle.state_lower[3])**2 or _bounds(v[0])[0] <= 0
++        flags[1] |= _bounds(_dot(a, a))[1] > limits[1]**2
++        if lo <= 0:
++            flags[2:] = True  # No finite conservative curvature bound.
++        else:
++            cross = _cross(v, a)
++            numerator = poly.polysub(poly.polymul(_cross(v, j), _dot(v, v)),
++                                     3 * poly.polymul(cross, _dot(v, a)))
++            flags[2] |= np.arctan(vehicle.wheelbase * _absolute_bound(cross) / lo**1.5) > limits[2]
++            flags[3] |= vehicle.wheelbase * _absolute_bound(numerator) / lo**2.5 > limits[3]
++    dense = np.linspace(0, times[-1], data.horizon * 16 + 1)
++    v, a, j = (curve(dense, order) for order in (1, 2, 3))
++    speed = np.linalg.norm(v, axis=-1)
++    dot = (v * a).sum(-1)
++    cross = v[:, 0] * a[:, 1] - v[:, 1] * a[:, 0]
++    if np.any(speed <= 1e-9):
++        peaks = [float(speed.max()), None, None, None]
++    else:
++        curvature = cross / speed**3
++        curvature_rate = ((v[:, 0] * j[:, 1] - v[:, 1] * j[:, 0]) * speed**2 - 3 * cross * dot) / speed**5
++        peaks = [float(speed.max()), float(np.max(np.abs(dot / speed))),
++                 float(np.max(np.abs(np.arctan(vehicle.wheelbase * curvature)))),
++                 float(np.max(np.abs(vehicle.wheelbase * curvature_rate / (1 + (vehicle.wheelbase * curvature)**2))))]
++    return dict(zip(("speed", "acceleration", "steering", "steering_rate"), flags.tolist(), strict=True)), peaks
++
++
++def evaluate(model, root, config, rows, seeds, safety):
++    reports, peaks, violations, diversities, pair_counts = [], [], Counter(), [], Counter()
++
++    def sample(scene_id, scene, sdf, seed):
++        context = make_local_context(scene_id, scene.goal, scene.speed, sdf, config.grid,
++                                     config.dataset.horizon, config.dataset.dt)
++        return run_flow_sampling(model, context, "nominal", seed=seed,
++                                 steps=safety.steps, solver=safety.solver).reference
++
++    for row in rows:
++        arrays = read_local_scene(root, row, config)
++        scene = LocalScene(EgoFrame(tuple(arrays["origin"]), float(arrays["heading"])),
++                           arrays["polygon"], arrays["circles"], arrays["goal"], float(arrays["speed"]),
++                           row["scenario"], row["geometry_id"], 0)
++        paths = []
++        for seed in seeds:
++            path = sample(row["scene_id"], scene, arrays["sdf"], seed)
++            _, report = run_generated_path_validation(path, scene, config, safety)
++            flags, peak = derivative_metrics(path, config)
++            violations.update({key: int(value) for key, value in flags.items()})
++            reports.append({"scene": row["scene_id"], "seed": seed, **report, "violations": flags, "peaks": peak})
++            peaks.append(peak)
++            paths.append(path)
++        diversities.extend(float(np.sqrt(np.mean((a - b)**2))) for i, a in enumerate(paths) for b in paths[i+1:])
++        if len(scene.circles):
++            for seed in seeds:
++                pair, counts = run_pair_search(scene, row["scene_id"], seed, np.random.default_rng(seed),
++                                               config, safety, sample)
++                pair_counts.update(searches=1, pairs=int(pair is not None), generations=counts["generations"])
++        print(f"Evaluated {row['scene_id']}", flush=True)
++    count = len(reports)
++    distributions = {}
++    for index, name in enumerate(("speed_mps", "tangential_acceleration_mps2", "steering_rad", "steering_rate_radps")):
++        values = [p[index] for p in peaks if p[index] is not None]
++        distributions[name] = {"undefined": count - len(values), "quantiles_p50_p90_p95_p99_max":
++                               np.quantile(values, [.5, .9, .95, .99, 1]).tolist() if values else None}
++    return {"samples": count, "dynamic_feasibility_rate": sum(r["dynamic_feasible"] for r in reports) / count,
++            "violation_rates": {key: value / count for key, value in violations.items()},
++            "peak_distributions": distributions,
++            "collision_rate": sum(r["label"] == "unsafe" for r in reports) / count,
++            "indeterminate_rate": sum(r["label"] == "indeterminate" for r in reports) / count,
++            "diversity_mean_pairwise_xy_rms_m": float(np.mean(diversities)),
++            "pair_generation": dict(pair_counts, yield_per_search=pair_counts["pairs"] / max(1, pair_counts["searches"])),
++            "records": reports}
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--dataset", type=Path, required=True)
++    parser.add_argument("--baseline", type=Path, required=True)
++    parser.add_argument("--combined", type=Path, required=True)
++    parser.add_argument("--output", type=Path, required=True)
++    parser.add_argument("--scenes-per-scenario", type=int, default=2)
++    parser.add_argument("--seeds", type=int, nargs="+", default=[101, 202, 303])
++    parser.add_argument("--steps", type=int, default=32)
++    args = parser.parse_args()
++    if args.scenes_per_scenario < 1 or len(set(args.seeds)) < 2 or len(set(args.seeds)) != len(args.seeds):
++        parser.error("Use positive scene count and at least two distinct seeds")
++    if args.output.exists():
++        parser.error("Output already exists")
++    torch.set_num_threads(2)
++    metadata, config = read_local_metadata(args.dataset)
++    manifest = read_scene_manifest(args.dataset, config)
++    rows = [r for scenario in SCENARIOS for r in
++            [r for r in manifest if r["split"] == "validation" and r["scenario"] == scenario][:args.scenes_per_scenario]]
++    checkpoints = [json.loads((directory / "metadata.json").read_text()) for directory in (args.baseline, args.combined)]
++    baseline, combined = checkpoints
++    for key in ("architecture", "dataset_id", "expert_manifest_sha256", "fit_groups", "validation_groups", "epochs_run"):
++        if baseline[key] != combined[key]:
++            raise ValueError(f"Unmatched models: {key}")
++    if (baseline["dataset_id"] != metadata["manifest_sha256"]
++            or baseline["expert_manifest_sha256"] != calculate_file_sha256(args.dataset / "metadata.json")):
++        raise ValueError("Evaluation dataset differs from training dataset")
++    def strip(settings):
++        return {k: v for k, v in settings.items() if not k.startswith("dynamic_")}
++    if strip(baseline["settings"]) != strip(combined["settings"]) or baseline["settings"].get("dynamic_weight", 0) != 0 or combined["settings"].get("dynamic_weight", 0) <= 0:
++        raise ValueError("Expected matched FM-only and combined training settings")
++    safety = SafetySettings(steps=args.steps)
++    result = {"split": "validation", "seeds": args.seeds, "scene_ids": [r["scene_id"] for r in rows],
++              "checkpoint_digests": [m["weights_sha256"] for m in checkpoints],
++              "steps": args.steps, "solver": safety.solver}
++    for name, directory, meta in zip(("baseline", "combined"), (args.baseline, args.combined), checkpoints, strict=True):
++        model = load_flow_checkpoint(directory, expected_sha256=meta["weights_sha256"])
++        result[name] = evaluate(model, args.dataset, config, rows, args.seeds, safety)
++    write_json(args.output, result)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/backend/experiments/trajectory_flow/pipeline.py b/backend/experiments/trajectory_flow/pipeline.py
+--- a/backend/experiments/trajectory_flow/pipeline.py
++++ b/backend/experiments/trajectory_flow/pipeline.py
+@@ -28,7 +28,7 @@
+         allowed = {f.name for f in fields(cls)}
+         optional = (
+             {"rollout_focus_weight", "rollout_clearance_weight",
+-             "rollout_steps", "rollout_batch_size"}
++             "rollout_steps", "rollout_batch_size"} | {key for key in allowed if key.startswith("dynamic_")}
+             if name == "training" else {"track_baseline"}
+         )
+         if set(config[name]) - allowed or not (allowed - optional) <= set(config[name]):
+diff --git a/tests/unit/test_local_sdf_dynamic_loss.py b/tests/unit/test_local_sdf_dynamic_loss.py
+--- /dev/null
++++ b/tests/unit/test_local_sdf_dynamic_loss.py
+@@ -0,0 +1,136 @@
++from dataclasses import replace
++
++import numpy as np
++import pytest
++import torch
++from scipy.interpolate import CubicSpline
++
++from backend.experiments.local_sdf_safety.safety_dataset_config import SafetySettings
++from backend.experiments.local_sdf_safety.validate_generated_path import (
++    run_generated_path_validation,
++)
++from backend.experiments.local_sdf_training.compare_objectives import derivative_metrics
++from backend.src.trajectory_flow.data import FlowExample
++from backend.src.trajectory_flow.dynamic_loss import DynamicLoss
++from backend.src.trajectory_flow.focused_loss import prepare_loss_geometry
++from backend.src.trajectory_flow.generate_local_scenes import EgoFrame, LocalScene
++from backend.src.trajectory_flow.local_dataset_config import LocalDatasetConfig
++from backend.src.trajectory_flow.local_sdf_model import (
++    NOMINAL_GUIDANCE,
++    SDFArchitecture,
++    SDFTrajectoryFlowModel,
++    make_local_context,
++)
++from backend.src.trajectory_flow.train import TrainingSettings, _batch_loss
++
++
++def setup_loss():
++    config, safety = LocalDatasetConfig(), SafetySettings()
++    loss = DynamicLoss(config, device=torch.device("cpu"),
++                       velocity_tolerance=safety.velocity_tolerance,
++                       steering_tolerance=safety.steering_tolerance)
++    return config, loss
++
++
++def test_physical_spline_derivatives_and_feasible_path():
++    config, loss = setup_loss()
++    t = np.arange(config.dataset.horizon + 1) * config.dataset.dt
++    path = torch.tensor(np.column_stack((t, np.zeros_like(t))))[None]
++    penalties = loss.penalties(path, torch.ones(1), 1.0)
++    assert max(float(p) for p in penalties) == 0
++    # Independent polynomial witness in physical seconds.
++    path = torch.tensor(np.column_stack((t, .01 * t**3)))[None]
++    spline = CubicSpline(t, path.numpy()[0])
++    # Operators include additional dense samples; compare endpoint physics.
++    speed, acc, steer, rate, velocity, vector_acc = loss.derivatives(path)
++    np.testing.assert_allclose(velocity[0, 0], spline(0, 1), atol=1e-10)
++    np.testing.assert_allclose(vector_acc[0, -1], spline(t[-1], 2), atol=1e-10)
++    np.testing.assert_allclose(speed[0, -1], np.sqrt(1 + (.03 * t[-1]**2)**2), rtol=1e-10)
++    assert torch.isfinite(torch.stack((acc, steer, rate))).all()
++
++
++@pytest.mark.parametrize("scale", [0., 1e-8, 1., 20.])
++def test_rest_low_speed_and_oscillation_have_finite_nonzero_gradients(scale):
++    config, loss = setup_loss()
++    t = torch.arange(config.dataset.horizon + 1, dtype=torch.float64) * config.dataset.dt
++    path = torch.stack((t * scale, .02 * scale * torch.cos(t * 10)), -1)[None].requires_grad_()
++    penalties = loss.penalties(path, torch.ones(1), 1.)
++    total = sum(penalties)
++    assert torch.isfinite(total) and total > 0
++    total.backward()
++    assert torch.isfinite(path.grad).all() and path.grad.abs().max() > 0
++
++
++def test_initial_state_and_peak_penalties():
++    config, loss = setup_loss()
++    t = torch.arange(config.dataset.horizon + 1, dtype=torch.float64) * config.dataset.dt
++    path = torch.stack((1.8 * t, .1 * t), -1)[None]
++    penalties = loss.penalties(path, torch.ones(1), 0.)
++    assert penalties[6] > 0  # Initial velocity includes heading mismatch.
++    curved = torch.stack((t, .4 * t.square()), -1)[None]
++    assert loss.penalties(curved, torch.ones(1), 0.)[7] > 0
++    path[:, 15, 1] += .1
++    mean = loss.penalties(path, torch.ones(1), 0.)
++    peaks = loss.penalties(path, torch.ones(1), 1.)
++    assert peaks[3] > 2 * mean[3]
++
++
++def test_clean_latent_decode_gradients_and_zero_weight_compatibility():
++    config, loss = setup_loss()
++    arch = SDFArchitecture(horizon=32, dt=.25, knots=31, width=32, depth=1, context_width=16)
++    model = SDFTrajectoryFlowModel(arch, NOMINAL_GUIDANCE)
++    context = make_local_context("test", np.array([8., 0.]), 1.,
++                                 np.zeros((config.grid.rows, config.grid.cols)), config.grid, 32, .25)
++    target = np.column_stack((np.linspace(0, 8, 33), np.zeros(33)))
++    rows = (FlowExample(context, "nominal", target, "test", None),)
++    model.set_normalization(target[None], [context])
++    latent = model.normalize(torch.tensor(target)[None], [context])
++    geometry = prepare_loss_geometry(model, rows, latent, footprint_radius=.25,
++                                     clearance_margin_m=.12, focus_sigma_m=.5)
++    clean = (latent + torch.cat((torch.zeros(1, 4), torch.randn(1, 62) * .1), -1)).requires_grad_()
++    dynamic, penalties = loss(model, clean, latent, geometry, rows, TrainingSettings())
++    delta = (clean[:, 4:] - latent[:, 4:]).reshape(1, 31, 2) * model.target_scale
++    path = geometry.decoded_targets + torch.einsum("hk,bkc->bhc", geometry.basis, delta)
++    torch.testing.assert_close(path.detach(), model.decode(clean), atol=1e-6, rtol=1e-6)
++    dynamic.backward()
++    assert clean.grad[:, 4:].abs().max() > 0 and torch.isfinite(clean.grad).all()
++    settings = TrainingSettings(dynamic_weight=0)
++    baseline = _batch_loss(model, rows, latent, geometry, torch.Generator().manual_seed(4), settings, training=True)
++    ignored = _batch_loss(model, rows, latent, geometry, torch.Generator().manual_seed(4),
++                          replace(settings, dynamic_peak_weight=99), training=True, dynamics=loss)
++    assert len(baseline) == 6
++    for a, b in zip(baseline, ignored, strict=True):
++        assert torch.equal(a, b)
++    combined = _batch_loss(model, rows, latent, geometry, torch.Generator().manual_seed(4),
++                           replace(settings, dynamic_weight=.01), training=True, dynamics=loss)
++    assert torch.equal(baseline[1], combined[1])
++    assert combined[0] > combined[1]
++    model.zero_grad()
++    combined[6].backward()
++    assert any(p.grad is not None and p.grad.abs().max() > 0 for p in model.parameters())
++
++
++@pytest.mark.parametrize("kwargs", [{"dynamic_weight": float("nan")}, {"dynamic_warmup_epochs": -1},
++                                    {"dynamic_steering_weight": -1}, {"dynamic_peak_weight": True}])
++def test_invalid_dynamic_configuration(kwargs):
++    with pytest.raises(ValueError):
++        TrainingSettings(**kwargs)
++
++
++def test_collision_remains_unpenalized_and_validator_metrics_are_separate():
++    config, loss = setup_loss()
++    t = np.arange(33) * .25
++    path = np.column_stack((t, np.zeros_like(t)))
++    scene = LocalScene(EgoFrame((0., 0.), 0.),
++                       np.array([[-2., -3.], [10., -3.], [10., 3.], [-2., 3.]]),
++                       np.array([[4., 0., .4]]), np.array([8., 0.]), 1., "detour", "test", 0)
++    _, report = run_generated_path_validation(path, scene, config, SafetySettings())
++    assert report["label"] == "unsafe" and report["dynamic_feasible"]
++    assert sum(loss.penalties(torch.tensor(path)[None], torch.ones(1), 1.)) == 0
++    flags, peaks = derivative_metrics(path, config)
++    assert not any(flags.values())
++    np.testing.assert_allclose(peaks, [1., 0., 0., 0.], atol=1e-8)
++    path[15, 1] = .5
++    flags, peaks = derivative_metrics(path, config)
++    _, report = run_generated_path_validation(path, scene, config, SafetySettings())
++    assert flags["steering"] and flags["steering_rate"] and not report["dynamic_feasible"]
+diff --git a/tests/integration/test_local_sdf_training.py b/tests/integration/test_local_sdf_training.py
+--- a/tests/integration/test_local_sdf_training.py
++++ b/tests/integration/test_local_sdf_training.py
+@@ -1,18 +1,34 @@
++import json
+ from dataclasses import replace
+ 
+ import numpy as np
++import pytest
+ import torch
+ 
+-from backend.src.trajectory_flow.format_local_dataset import run_local_dataset_generation
++from backend.experiments.local_sdf_safety.safety_dataset_config import SafetySettings
++from backend.src.trajectory_flow.dynamic_loss import DynamicLoss
++from backend.src.trajectory_flow.format_local_dataset import (
++    run_local_dataset_generation,
++)
+ from backend.src.trajectory_flow.local_dataset_config import LocalDatasetConfig
+-from backend.src.trajectory_flow.local_sdf_model import SDFArchitecture, SDFTrajectoryFlowModel
++from backend.src.trajectory_flow.local_sdf_model import (
++    SDFArchitecture,
++    SDFTrajectoryFlowModel,
++)
+ from backend.src.trajectory_flow.read_local_dataset import (
+-    read_local_metadata, read_scene_manifest, run_local_training_preparation,
++    read_local_metadata,
++    read_scene_manifest,
++    run_local_training_preparation,
+ )
+-from backend.src.trajectory_flow.train import TrainingSettings, load_flow_checkpoint, run_flow_training
++from backend.src.trajectory_flow.train import (
++    TrainingSettings,
++    load_flow_checkpoint,
++    run_flow_training,
++)
+ 
+ 
+-def test_local_dataset_training_and_weight_only_reload(tmp_path):
++@pytest.mark.parametrize("dynamic_weight", [0., .01])
++def test_local_dataset_training_and_weight_only_reload(tmp_path, dynamic_weight):
+     cfg = LocalDatasetConfig()
+     cfg = replace(cfg, dataset=replace(cfg.dataset, train_groups_per_scenario=1,
+                                        validation_groups_per_scenario=1, test_groups_per_scenario=1))
+@@ -33,7 +49,18 @@
+                            knots=cfg.dataset.horizon - 1, grid=cfg.grid,
+                            width=32, depth=1, context_width=16)
+     output = tmp_path / 'model'
+-    result = run_flow_training(prepared, arch, TrainingSettings(epochs=1, batch_size=8, threads=1), output)
++    safety = SafetySettings()
++    dynamics = DynamicLoss(cfg, device=torch.device("cpu"), velocity_tolerance=safety.velocity_tolerance,
++                           steering_tolerance=safety.steering_tolerance)
++    settings = TrainingSettings(epochs=1, batch_size=8, threads=1, dynamic_weight=dynamic_weight)
++    result = run_flow_training(prepared, arch, settings, output, dynamics=dynamics)
++    history = json.loads((output / "history.json").read_text())
++    if dynamic_weight:
++        assert history[0]["dynamic_weight_effective"] == dynamic_weight / settings.dynamic_warmup_epochs
++        assert history[0]["train_objective"] > history[0]["train_mse"]
++        assert history[0]["validation_objective"] == pytest.approx(
++            history[0]["validation_mse"] + dynamic_weight * history[0]["validation_dynamic_loss"])
++        assert result["dynamic_config"]["vehicle"]["wheelbase"] == cfg.vehicle.wheelbase
+     model = load_flow_checkpoint(output, expected_sha256=result['weights_sha256'])
+     assert isinstance(model, SDFTrajectoryFlowModel)
+     row = prepared.validation[0]
+diff --git a/backend/experiments/local_sdf_training/README.md b/backend/experiments/local_sdf_training/README.md
+--- a/backend/experiments/local_sdf_training/README.md
++++ b/backend/experiments/local_sdf_training/README.md
+@@ -74,3 +74,81 @@
+ sources. A future online adapter must rasterize the current local scene and
+ transform the resulting reference back to world coordinates; this experiment does
+ not integrate live MPC or change the existing CoDRe algorithms.
++
++## Optional physics-aware flow-matching objective
++
++The training-only objective is `FM + dynamic_weight * warmup * dynamic_loss`.
++The default `dynamic_weight = 0` preserves the previous FM calculation, random
++stream, optimizer path and history fields. No collision loss, output smoothing,
++projection, sampling changes or unsafe training targets are added.
++
++The clean latent estimate is `xt + (1-t)*prediction`. Decoding uses the existing
++fit-only coefficient normalization and spline basis: decoded target plus the
++physical coefficient delta. This is algebraically the existing decoder with
++fixed endpoints, but retains gradients rather than entering NumPy inference.
++A precomputed not-a-knot cubic derivative operator uses physical `dt`, matching
++`PathDiagnostics` in the unchanged safety dataset validator. It samples each
++physical interval at vehicle substeps, including both one-sided knot jerks.
++
++The four requested normalized squared excess penalties use speed, tangential
++acceleration, `atan(wheelbase*curvature)`, and its analytic time derivative.
++Additional terms cover total acceleration (the validator's stricter check),
++forward/minimum speed, initial velocity vector (including heading), and initial
++steering. Limits come from the frozen dataset vehicle configuration; initial
++state tolerances come from `SafetySettings`. All examples, including classifier
++free dropout examples, contribute. Each term is its temporal mean **plus**
++`dynamic_peak_weight` times its per-trajectory maximum, then averaged over batch.
++
++Physical calculations use float64 and a speed-squared denominator floor of
++`1e-12 m²/s²`. No low-speed points are excluded; an explicit minimum/forward-speed
++penalty remains active even at rest. This is a finite differentiable surrogate,
++not a feasibility certificate. The validator bounds whole intervals using
++Bernstein hulls and conservatively bounds steering rate by `L*abs(curvature_rate)`;
++training uses the exact steering derivative. Therefore a zero sampled loss does
++not guarantee validator acceptance, especially near rest or between sample times.
++
++Optional `[training]` keys (all weights are finite and nonnegative):
++
++```toml
++dynamic_weight = 0.01               # lambda_dyn; experimental, requires tuning
++dynamic_warmup_epochs = 10          # min(1, epoch / warmup); 0 means full immediately
++dynamic_peak_weight = 1.0
++dynamic_speed_weight = 1.0
++dynamic_acceleration_weight = 1.0
++dynamic_steering_weight = 1.0
++dynamic_steering_rate_weight = 1.0
++dynamic_total_acceleration_weight = 1.0
++dynamic_forward_speed_weight = 1.0
++dynamic_initial_velocity_weight = 1.0
++dynamic_initial_steering_weight = 1.0
++grad_clip = 1.0                     # existing global gradient norm cap
++```
++
++Keep `grad_clip` only once in the TOML. Validation always uses the full requested
++lambda for comparable checkpoint selection across warm-up epochs. History logs
++`train_mse`/`validation_mse` as unweighted FM, `*_objective` as weighted total,
++`*_dynamic_loss`, each `*_dynamic_<term>`, and `dynamic_weight_effective`.
++Resume identity includes the dynamic source, settings, physical configuration
++and tolerances. Existing frozen checkpoints remain loadable; resuming an old
++training run across a source change still requires the existing strict identity.
++
++For a matched comparison, copy `training.toml` into `fm.toml` and `physics.toml`,
++add the keys above only to `physics.toml`, and use fresh output directories.
++Keep architecture, dataset, seed, epochs and optimizer settings identical.
++Set `patience >= epochs` in both files to enforce equal optimizer budgets.
++
++```powershell
++uv run python -m backend.experiments.local_sdf_training.train_model --dataset runs/local_sdf_data --config fm.toml --output runs/fm_comparison
++uv run python -m backend.experiments.local_sdf_training.train_model --dataset runs/local_sdf_data --config physics.toml --output runs/physics_comparison
++uv run python -m backend.experiments.local_sdf_training.compare_objectives --dataset runs/local_sdf_data --baseline runs/fm_comparison --combined runs/physics_comparison --scenes-per-scenario 2 --seeds 101 202 303 --steps 32 --output runs/physics_comparison.json
++uv run pytest tests/unit/test_local_sdf_dynamic_loss.py tests/integration/test_local_sdf_training.py tests/unit/test_trajectory_flow_rollout_loss.py tests/integration/test_trajectory_flow_training.py
++```
++
++Evaluation checks matched metadata and samples the original trajectories on a
++fixed prefix per scenario of the held-out **validation** split; it does not use
++the reserved test split. The report contains unchanged-validator feasibility,
++conservative per-channel violation rates (speed includes forward/minimum speed),
++dense peak quantiles, witnessed collision and indeterminate rates, mean pairwise
++XY RMS diversity over seeds, and existing safe–unsafe pair-search yield. Pair
++search uses the same fixed seeds and budgets and never replaces failed searches.
++These development results are not a reserved-test or closed-loop safety claim.

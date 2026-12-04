@@ -1,0 +1,25 @@
+diff --git a/backend/experiments/local_sdf_training/training.toml b/backend/experiments/local_sdf_training/training.toml
+--- a/backend/experiments/local_sdf_training/training.toml
++++ b/backend/experiments/local_sdf_training/training.toml
+@@ -10,6 +10,9 @@
+ learning_rate = 0.0005
+ weight_decay = 0.0001
+ grad_clip = 1.0
++# Experimental opt-in; short-budget comparisons did not show an improvement.
++dynamic_weight = 0.000001
++dynamic_warmup_epochs = 10
+ unconditional_probability = 0.15
+ patience = 20
+ threads = 2
+diff --git a/backend/experiments/local_sdf_training/README.md b/backend/experiments/local_sdf_training/README.md
+--- a/backend/experiments/local_sdf_training/README.md
++++ b/backend/experiments/local_sdf_training/README.md
+@@ -78,6 +78,8 @@
+ ## Optional physics-aware flow-matching objective
+ 
+ The training-only objective is `FM + dynamic_weight * warmup * dynamic_loss`.
++The checked-in `training.toml` opts in with `dynamic_weight = 0.000001` and a
++10-epoch warm-up. Set its weight to zero for an FM-only run.
+ The default `dynamic_weight = 0` preserves the previous FM calculation, random
+ stream, optimizer path and history fields. No collision loss, output smoothing,
+ projection, sampling changes or unsafe training targets are added.

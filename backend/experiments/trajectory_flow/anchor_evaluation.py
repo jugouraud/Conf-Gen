@@ -5,18 +5,19 @@ from pathlib import Path
 import numpy as np
 from sklearn.metrics import average_precision_score, roc_auc_score
 
-from backend.src.common.storage import write_csv
-from backend.src.expert.storage import publish_jsonl, publish_record
-from backend.src.trajectory_flow.adaptive_anchors import (
+from backend.src.codre.score_anchor_distances import joint_flags
+from backend.src.codre.select_anchors import (
     AnchorBank,
     score_anchor_banks,
     selected_ids,
 )
+from backend.src.common.storage import write_csv
+from backend.src.expert.storage import publish_jsonl, publish_record
 
 
 def evaluate_joint(scores, labels: np.ndarray, thresholds: dict) -> tuple[dict, np.ndarray, np.ndarray]:
     rs, ru = thresholds["r_safe"], thresholds["r_unsafe"]
-    safe_flag, unsafe_flag = scores.safe > rs, scores.unsafe <= ru
+    safe_flag, unsafe_flag = joint_flags(scores.safe, scores.unsafe, rs, ru)
     flagged = safe_flag | unsafe_flag
     ranking = np.maximum(scores.safe / rs, 2 - scores.unsafe / ru)
     if not labels.any() or labels.all():

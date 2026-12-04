@@ -1,19 +1,11 @@
 """Separate marginal clearance-score calibration, never a repair objective."""
 
-import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 import numpy as np
 
-
-def upper_score_quantile(scores: Sequence[float], alpha: float) -> float:
-    """Upper finite-sample rank with ties and +inf (failed outputs) retained."""
-    values = np.asarray(scores, dtype=np.float64)
-    if values.ndim != 1 or np.isnan(values).any() or not 0 < alpha < 1:
-        raise ValueError("Expected scores without NaN and 0<alpha<1")
-    rank = math.ceil((len(values) + 1) * (1 - alpha))
-    return float(np.sort(values)[rank - 1]) if rank <= len(values) else math.inf
+from backend.src.codre.calibrate_thresholds import upper_score_quantile
 
 
 @dataclass(frozen=True)

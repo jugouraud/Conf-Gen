@@ -5,6 +5,7 @@ from dataclasses import replace
 
 import numpy as np
 
+from backend.src.codre.calibrate_thresholds import calculate_conformal_cutoff
 from backend.src.control.contracts import Anchor, Detector, Example, ProbeBank
 from backend.src.control.model import TrajectoryModel
 from backend.src.control.partition import (
@@ -12,7 +13,6 @@ from backend.src.control.partition import (
     validate_partitions,
 )
 from backend.src.control.signatures import evaluate_signature, score_signature
-from backend.src.detection.calibration import calculate_conformal_cutoff
 
 
 def run_detector_calibration(

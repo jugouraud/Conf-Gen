@@ -6,6 +6,12 @@ import numpy as np
 import torch
 from sklearn.metrics import average_precision_score, roc_auc_score
 
+from backend.src.codre.calibrate_thresholds import (
+    calculate_conformal_cutoff as calculate_conformal_cutoff,
+)
+from backend.src.codre.score_anchor_distances import (
+    aggregate_anchor_distances as aggregate_anchor_distances,
+)
 from backend.src.detection.definitions import (
     ADAPTIVE_SCORE_KIND,
     DISTANCE_METHODS,
@@ -70,19 +76,6 @@ def calculate_weighted_anchor_distance(distances, spec):
     return float(torch.dot(torch.softmax(logits, dim=0), distances))
 
 
-def calculate_conformal_cutoff(scores, alpha):
-    scores = np.asarray(scores, dtype=np.float64)
-    if (
-        scores.ndim != 1
-        or not len(scores)
-        or not np.isfinite(scores).all()
-        or not 0 < alpha < 1
-    ):
-        raise ValueError("Expected finite calibration scores and 0 < alpha < 1")
-    rank = math.ceil((len(scores) + 1) * (1 - alpha))
-    return float(np.sort(scores)[rank - 1]) if rank <= len(scores) else math.inf
-
-
 def cap_unsafe_cutoff(unsafe_cutoff, safe_calibration_unsafe_scores, cap_alpha):
     """JP's lower-order-statistic cap, fitted using safe calibration only.
 
@@ -122,24 +115,6 @@ def fit_distance_rule(method, anchor_distances, bandwidth_scale=1.0):
     elif method not in ("euclidean", "anchor_static"):
         raise ValueError("Unknown distance method")
     return spec
-
-
-def aggregate_anchor_distances(distances, spec):
-    values = np.asarray(distances, dtype=np.float64)
-    if (
-        values.ndim not in (1, 2)
-        or not values.shape[-1]
-        or not np.isfinite(values).all()
-        or (values < 0).any()
-    ):
-        raise ValueError("Expected finite nonnegative anchor distances")
-    if spec["method"] == "euclidean":
-        return values.min(axis=-1)
-    if spec["method"] == "anchor_static":
-        return values.mean(axis=-1)
-    logits = -0.5 * (values / spec["bandwidth"]) ** 2
-    weights = np.exp(logits - logits.max(axis=-1, keepdims=True))
-    return (weights * values).sum(axis=-1) / weights.sum(axis=-1)
 
 
 def calibrate_safe_distance_threshold(

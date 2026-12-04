@@ -1,0 +1,51 @@
+[dataset]
+seed = 20261204
+horizon = 32
+dt = 0.25
+train_groups_per_scenario = 1250
+validation_groups_per_scenario = 250
+test_groups_per_scenario = 250
+references_per_scene = 2
+candidates_per_side = 24
+scene_attempts = 80
+goal_distance = [7.0, 9.0]
+curvature = [0.02, 0.055]
+track_width = [3.5, 5.0]
+width_variation = 0.25
+start_offset = 0.30
+heading_offset = 0.10
+goal_offset = 0.25
+initial_speed = [0.85, 1.10]
+obstacle_radius = [0.30, 0.55]
+detour_radius_scale = 1.25
+extra_obstacles = 2
+lateral_deviation = [0.75, 1.65]
+speed_variation = 0.35
+minimum_speed = 0.10
+clearance = 0.12
+minimum_progress = 5.0
+minimum_path_difference = 0.15
+
+[grid]
+x_min = -3.0
+y_min = -6.0
+resolution = 0.25
+rows = 49
+cols = 65
+clip = 4.0
+
+[vehicle]
+kind = "bicycle"
+output = "xy"
+footprint_radius = 0.25
+wheelbase = 0.5
+max_speed = 2.5
+max_acceleration = 2.5
+max_steering = 0.55
+max_steering_rate = 1.2
+state_lower = [-30.0, -20.0, -3.141592653589793, 0.0, -0.55]
+state_upper = [30.0, 20.0, 3.141592653589793, 2.5, 0.55]
+input_lower = [-2.5, -1.2]
+input_upper = [2.5, 1.2]
+substeps = 4
+integration_margin = 0.002

@@ -16,6 +16,10 @@ SPACE_METHODS = {
 }
 IMPLEMENTATION_FILES = (
     "backend/runtime/colab.py",
+    "backend/src/codre/__init__.py",
+    "backend/src/codre/calibrate_thresholds.py",
+    "backend/src/codre/measure_signature_distances.py",
+    "backend/src/codre/score_anchor_distances.py",
     "backend/src/common/archives.py",
     "backend/runtime/detection.py",
     "backend/src/detection/extract.py",

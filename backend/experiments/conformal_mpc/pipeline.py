@@ -7,10 +7,10 @@ from pathlib import Path
 import torch
 from threadpoolctl import threadpool_limits
 
-from backend.experiments.conformal_mpc.evaluate import run_simulation_evaluation
-from backend.experiments.conformal_mpc.freeze import run_policy_freezing
-from backend.experiments.conformal_mpc.prepare import run_simulation_preparation
-from backend.experiments.conformal_mpc.report import run_simulation_reporting
+from backend.experiments.conformal_mpc.evaluate_simulation import run_simulation_evaluation
+from backend.experiments.conformal_mpc.freeze_policy import run_policy_freezing
+from backend.experiments.conformal_mpc.prepare_simulation import run_simulation_preparation
+from backend.experiments.conformal_mpc.report_simulation import run_simulation_reporting
 from backend.src.control.calibrate import run_detector_calibration
 from backend.src.control.coverage import run_output_calibration
 from backend.src.control.probes import run_probe_construction
