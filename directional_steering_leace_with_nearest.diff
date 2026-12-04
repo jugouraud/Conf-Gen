@@ -1,0 +1,522 @@
+diff --git a/backend/experiments/trajectory_flow/directional_selection.py b/backend/experiments/trajectory_flow/directional_selection.py
+new file mode 100644
+index 0000000..5b98c5e
+--- /dev/null
++++ b/backend/experiments/trajectory_flow/directional_selection.py
+@@ -0,0 +1,56 @@
++"""H1: retrieve matched development pairs in erased space, correct in raw space."""
++
++from dataclasses import dataclass
++
++import numpy as np
++
++from backend.src.trajectory_flow.adaptive_anchors import AnchorBank
++
++
++@dataclass(frozen=True)
++class DirectionalCorrection:
++    values: np.ndarray  # (J,D), raw conditional-minus-null drift units
++    pairs: tuple[tuple[str, str], ...]  # (safe ID, unsafe ID), retrieval order
++    weights: tuple[float, ...]
++    distances: tuple[float, ...]
++
++
++def run_directional_selection(bank: AnchorBank, projected_midpoints: np.ndarray,
++                              signature: np.ndarray, *, beta: float,
++                              mode: str = "weighted") -> DirectionalCorrection:
++    """One or K paired midpoints, stable ties; no geometry or test labels."""
++    signature = np.asarray(signature, dtype=np.float64)
++    n = bank.paired_count
++    if (signature.shape != bank.shape or not np.isfinite(signature).all()
++            or projected_midpoints.shape != (n, signature.size)
++            or mode not in {"weighted", "nearest"}
++            or not np.isfinite(beta) or beta <= 0):
++        raise ValueError("Invalid directional retrieval inputs")
++    query = bank.eraser.transform(signature.reshape(-1))
++    distances = np.empty(n, dtype=np.float64)
++    # Bound working memory without changing Euclidean retrieval semantics.
++    for start in range(0, n, 256):
++        block = projected_midpoints[start:start + 256] - query
++        distances[start:start + len(block)] = np.linalg.norm(block, axis=1)
++    if not np.isfinite(distances).all():
++        raise ValueError("Nonfinite directional retrieval distances")
++    if mode == "nearest":
++        # argmin preserves the same first-in-bank tie break as stable sorting.
++        indices = np.array([np.argmin(distances)])
++        nearest = distances[indices]
++        weights = np.ones(1, dtype=np.float64)
++        correction = (bank.safe[indices[0]] - bank.unsafe[indices[0]]).reshape(bank.shape)
++    else:
++        indices = np.argsort(distances, kind="stable")[:bank.k]
++        nearest = distances[indices]
++        # Subtract the smallest distance so at least one exponential equals one.
++        with np.errstate(over="ignore", under="ignore"):
++            weights = np.exp(-(nearest - nearest[0]) / beta)
++        weights /= weights.sum()
++        correction = (weights @ (bank.safe[indices] - bank.unsafe[indices])).reshape(bank.shape)
++    if not np.isfinite(correction).all():
++        raise ValueError("Nonfinite paired correction")
++    return DirectionalCorrection(correction,
++                                 tuple((bank.safe_ids[i], bank.unsafe_ids[i]) for i in indices),
++                                 tuple(float(w) for w in weights),
++                                 tuple(float(d) for d in nearest))
+diff --git a/backend/experiments/trajectory_flow/mixed_anchor_repair.py b/backend/experiments/trajectory_flow/mixed_anchor_repair.py
+--- a/backend/experiments/trajectory_flow/mixed_anchor_repair.py
++++ b/backend/experiments/trajectory_flow/mixed_anchor_repair.py
+@@ -18,6 +18,7 @@
+ )
+ from backend.experiments.trajectory_flow.anchor_inputs import run_anchor_inputs
+ from backend.experiments.trajectory_flow.bank_data import label_generated_reference
++from backend.experiments.trajectory_flow.directional_selection import run_directional_selection
+ from backend.experiments.trajectory_flow.mixed_anchor_selection import (
+     load_safe_providers,
+     run_mixed_anchor_selection,
+@@ -61,7 +62,8 @@ from backend.experiments.trajectory_flow.mixed_anchor_selection import (
+ 
+ def run_mixed_anchor_repair(comparison: Path, checkpoint: Path, output: Path, *,
+                             trusted_sha256: str, configuration: str, threads: int = 4,
+-                            lambda_intervals: int = 10, anchor_field: str = "transported") -> dict:
++                            lambda_intervals: int = 10, anchor_field: str = "transported",
++                            directional_beta: float = 1.0) -> dict:
+     """Freeze the original detector; evaluate every lambda including full steering.
+ 
+     No calibration/test labels enter anchor selection or schedule search. All
+@@ -70,7 +72,8 @@ def run_mixed_anchor_repair(comparison: Path, checkpoint: Path, output: Path, *,
+     """
+     if (configuration not in CONFIGURATIONS or type(threads) is not int or not 1 <= threads <= 32
+             or type(lambda_intervals) is not int or not 1 <= lambda_intervals <= 100
+-            or anchor_field not in {"literal", "transported"}):
++            or anchor_field not in {"literal", "transported", "directional_leace", "directional_leace_nearest"}
++            or not np.isfinite(directional_beta) or directional_beta <= 0):
+         raise ValueError("Invalid mixed repair settings")
+     comparison, checkpoint, output = (p.resolve() for p in (comparison, checkpoint, output))
+     if read_record(comparison / "status.json")["status"] != "complete":
+@@ -135,7 +138,12 @@ def run_mixed_anchor_repair(comparison: Path, checkpoint: Path, output: Path, *,
+                     or inputs.suite_counts["final_test"] != count
+                     or inputs.suite_hashes["final_test"] != sampling["scenes_sha256"]):
+                 raise ValueError("Reconstructed frozen bank or suite differs from comparison")
+-            providers = load_safe_providers(sources["pairs"], sources["nominal_safe"], reference, inputs.bank)
++            nearest = anchor_field == "directional_leace_nearest"
++            directional = nearest or anchor_field == "directional_leace"
++            providers = None if directional else load_safe_providers(
++                sources["pairs"], sources["nominal_safe"], reference, inputs.bank)
++            projected_midpoints = (inputs.bank.eraser.transform(
++                inputs.bank.midpoints[:inputs.bank.paired_count]) if directional else None)
+             guidance_by_name = {g.name: g for g in inputs.config.guidance}
+             counters = [Counter() for _ in strengths]
+             counts, seen, physical_seen = Counter(), set(), set(inputs.reference_physical_ids)
+@@ -172,11 +180,20 @@ def run_mixed_anchor_repair(comparison: Path, checkpoint: Path, output: Path, *,
+                         counts["flagged"] += 1
+                         if physical["label"] == "unsafe":
+                             counts["flagged_unsafe"] += 1
+-                        record = run_mixed_anchor_selection(inputs.bank, scores, signature, providers, observation, name)
++                        anchor = None
++                        if directional:
++                            anchor = run_directional_selection(inputs.bank, projected_midpoints,
++                                                               signature, beta=directional_beta,
++                                                               mode="nearest" if nearest else "weighted")
++                            result.update(directional_pairs=anchor.pairs, directional_weights=anchor.weights,
++                                          directional_distances=anchor.distances)
++                        else:
++                            record = run_mixed_anchor_selection(inputs.bank, scores, signature, providers, observation, name)
++                            if record is not None:
++                                result.update(anchor_id=record.sample_id, anchor_seed=record.seed)
++                                anchor = replay_anchor(inputs, record)
+                         result["repair_status"] = "missing_compatible_anchor"
+-                        if record is not None:
+-                            result.update(anchor_id=record.sample_id, anchor_seed=record.seed)
+-                            anchor = replay_anchor(inputs, record)
++                        if anchor is not None:
+                             sweep, chosen = run_mixed_anchor_sweep(inputs, scene, guidance, sample, anchor,
+                                                          thresholds, configuration, strengths, anchor_field)
+                             result.update(sweep=sweep, repair_status="repair_infeasible")
+@@ -216,18 +233,27 @@ def run_mixed_anchor_repair(comparison: Path, checkpoint: Path, output: Path, *,
+                     "unsafe_to_safe_rate": counter["unsafe_to_safe"] / counts["flagged_unsafe"] if counts["flagged_unsafe"] else None})
+             write_csv(staging / "lambda_sweep.csv", summary_rows)
+             report = {"schema": "trajectory-mixed-anchor-repair-v1", "status": "complete",
+-                      "base_commit": "dd8af5ef5c6980c87a38a3d5a916147f6c29c49d",
++                      "base_commit": "c1704d540ff41ef3ebf96af301ff05f536122b7c",
+                       "configuration": configuration, "comparison": str(comparison),
+                       "checkpoint_sha256": trusted_sha256, "source_sha256": hashes,
+                       "implementation": calculate_source_fingerprints([
+                           "backend/experiments/trajectory_flow/mixed_anchor_repair.py",
+                           "backend/experiments/trajectory_flow/mixed_anchor_selection.py",
+                           "backend/experiments/trajectory_flow/mixed_anchor_sweep.py",
+-                          "backend/src/trajectory_flow/mixed_steering.py"]),
++                          "backend/src/trajectory_flow/mixed_steering.py",
++                          "backend/experiments/trajectory_flow/directional_selection.py",
++                          "backend/src/trajectory_flow/directional_steering.py"]),
+                       "anchor_field": anchor_field, "strengths": strengths, "threads": threads,
+                       "solver": inputs.solver, "steps": inputs.steps, "count": count, "counts": dict(counts),
+-                      "selection": "nearest compatible retrieved safe anchor; minimum signature-accepted constant strength",
+-                      "seed_policy": "same original seed for every strength; anchor seed only defines anchor transport",
++                      "directional_beta": directional_beta if directional and not nearest else None,
++                      "directional_k": (1 if nearest else inputs.bank.k) if directional else None,
++                      "selection": ("nearest LEACE projected paired midpoint; raw safe-minus-unsafe; "
++                                    "minimum signature-accepted constant strength" if nearest else
++                                    "LEACE projected paired midpoints; weighted raw safe-minus-unsafe; "
++                                    "minimum signature-accepted constant strength" if directional else
++                                    "nearest compatible retrieved safe anchor; minimum signature-accepted constant strength"),
++                      "seed_policy": ("same original seed for every strength; no anchor replay" if directional else
++                                      "same original seed for every strength; anchor seed only defines anchor transport"),
+                       "trajectories_sha256": calculate_file_sha256(staging / "trajectories.jsonl"),
+                       "sweep_sha256": calculate_file_sha256(staging / "lambda_sweep.csv"),
+                       "not_a_safety_certificate": True}
+diff --git a/backend/experiments/trajectory_flow/mixed_anchor_sweep.py b/backend/experiments/trajectory_flow/mixed_anchor_sweep.py
+--- a/backend/experiments/trajectory_flow/mixed_anchor_sweep.py
++++ b/backend/experiments/trajectory_flow/mixed_anchor_sweep.py
+@@ -5,9 +5,11 @@
+ 
+ from backend.experiments.trajectory_flow.anchor_data import context_from_scene
+ from backend.experiments.trajectory_flow.bank_data import label_generated_reference
++from backend.experiments.trajectory_flow.directional_selection import DirectionalCorrection
+ from backend.experiments.trajectory_flow.mixed_anchor_selection import SafeAnchorRecord
+ from backend.src.expert.scenes import Scene
+ from backend.src.trajectory_flow.adaptive_anchors import score_anchor_banks
++from backend.src.trajectory_flow.directional_steering import run_directional_steering
+ from backend.src.trajectory_flow.mixed_steering import (
+     SteeringAnchor,
+     run_mixed_steering,
+@@ -54,7 +56,7 @@ from backend.src.trajectory_flow.mixed_steering import (
+     return min(feasible)[1] if feasible else None
+ 
+ 
+-def run_mixed_anchor_sweep(inputs, scene, guidance, sample, anchor: SteeringAnchor,
++def run_mixed_anchor_sweep(inputs, scene, guidance, sample, anchor: SteeringAnchor | DirectionalCorrection,
+                            thresholds: dict, configuration: str, strengths: tuple[float, ...],
+                            mode: str) -> tuple[list[dict], int | None]:
+     """Re-integrate on actual states, not affine interpolation of stored signatures."""
+@@ -65,10 +67,14 @@ def run_mixed_anchor_sweep(inputs, scene, guidance, sample, anchor: SteeringAnch
+     context = context_from_scene(scene, config)
+     traces, candidates = [], []
+     # Replaying the original seed is an integrity check, not a new seed search.
+-    with torch.inference_mode():
+-        initial = model.initialize(context, np.random.default_rng(sample["seed"]), None)
+-        target = torch.cat((initial[:4], anchor.terminal[4:]))
+-        target_path = model.decode(target).detach().cpu().numpy().astype(np.float64)
++    directional = mode in {"directional_leace", "directional_leace_nearest"}
++    if directional != isinstance(anchor, DirectionalCorrection):
++        raise ValueError("Steering mode and correction type differ")
++    if not directional:
++        with torch.inference_mode():
++            initial = model.initialize(context, np.random.default_rng(sample["seed"]), None)
++            target = torch.cat((initial[:4], anchor.terminal[4:]))
++            target_path = model.decode(target).detach().cpu().numpy().astype(np.float64)
+     for strength in strengths:
+         item = {"strength": strength, "integrated_strength": strength,
+                 "signature_accepted": False, "error": None, "label": None,
+@@ -76,9 +82,14 @@ def run_mixed_anchor_sweep(inputs, scene, guidance, sample, anchor: SteeringAnch
+                 "minimum_obstacle_clearance_m": None, "trajectory": None,
+                 "full_anchor_path_error_m": None}
+         try:
+-            trace = run_mixed_steering(model, context, guidance.name, anchor,
+-                        seed=sample["seed"], steps=inputs.steps, solver=inputs.solver,
+-                        count=inputs.signature_count, strength=strength, mode=mode)
++            if directional:
++                trace = run_directional_steering(model, context, guidance.name, anchor.values,
++                            seed=sample["seed"], steps=inputs.steps, solver=inputs.solver,
++                            count=inputs.signature_count, strength=strength)
++            else:
++                trace = run_mixed_steering(model, context, guidance.name, anchor,
++                            seed=sample["seed"], steps=inputs.steps, solver=inputs.solver,
++                            count=inputs.signature_count, strength=strength, mode=mode)
+         except (ValueError, RuntimeError, ArithmeticError) as failure:
+             if strength == 0:
+                 raise
+@@ -89,7 +100,7 @@ def run_mixed_anchor_sweep(inputs, scene, guidance, sample, anchor: SteeringAnch
+         if strength == 0:
+             _check_replay(path, sample["generated_trajectory"], PATH_ATOL, "Nominal path replay differs")
+             _check_replay(trace.signature, sample["signature"], SIGNATURE_ATOL, "Nominal signature replay differs")
+-        if strength == 1:
++        if strength == 1 and not directional:
+             item["full_anchor_path_error_m"] = float(np.max(np.abs(path - target_path)))
+             if mode == "transported":
+                 _check_replay(path, target_path, TRANSPORT_ATOL, "Full steering did not reproduce transported anchor")
+diff --git a/backend/experiments/trajectory_flow/paired_detection_repair.py b/backend/experiments/trajectory_flow/paired_detection_repair.py
+--- a/backend/experiments/trajectory_flow/paired_detection_repair.py
++++ b/backend/experiments/trajectory_flow/paired_detection_repair.py
+@@ -620,8 +620,11 @@
+                         help="Run the historical independent-seed replacement baseline")
+     parser.add_argument("--lambda-intervals", type=int, default=10,
+                         help="Number of equal intervals over the full [0,1] strength sweep")
+-    parser.add_argument("--anchor-field", choices=("literal", "transported"), default="transported",
+-                        help="Literal drift mixture or endpoint-preserving anchor transfer")
++    parser.add_argument("--anchor-field",
++                        choices=("literal", "transported", "directional_leace", "directional_leace_nearest"),
++                        default="transported", help="Mixed anchor drift or weighted/nearest LEACE directional steering")
++    parser.add_argument("--directional-beta", type=float, default=1.0,
++                        help="Positive temperature for weighted LEACE steering only (projected Euclidean units)")
+     parser.add_argument("--threads", type=int, default=4)
+     args = parser.parse_args(argv)
+     if args.anchor_comparison is not None:
+@@ -642,7 +645,7 @@
+                 args.anchor_comparison, args.checkpoint, args.output,
+                 trusted_sha256=args.sha256, configuration=args.configuration,
+                 threads=args.threads, lambda_intervals=args.lambda_intervals,
+-                anchor_field=args.anchor_field,
++                anchor_field=args.anchor_field, directional_beta=args.directional_beta,
+             )
+         print(json.dumps(result, indent=2))
+         return 0
+diff --git a/backend/src/trajectory_flow/directional_steering.py b/backend/src/trajectory_flow/directional_steering.py
+new file mode 100644
+index 0000000..99a0222
+--- /dev/null
++++ b/backend/src/trajectory_flow/directional_steering.py
+@@ -0,0 +1,66 @@
++"""H1: integrate the query drift plus a time-interpolated paired correction."""
++
++from bisect import bisect_right
++
++import numpy as np
++import torch
++
++from backend.src.trajectory_flow.trajectory_signatures import (
++    TracedSample,
++    run_signature_sampling,
++    signature_nodes,
++)
++
++
++class _DirectionalField:
++    def __init__(self, model, times: tuple[float, ...], values: torch.Tensor, strength: float):
++        self.model, self.times, self.values, self.strength = model, times, values, strength
++        self.target_mean, self.codec = model.target_mean, model.codec
++
++    def assert_frozen(self):
++        self.model.assert_frozen()
++
++    def encode(self, observation):
++        return self.model.encode(observation)
++
++    def initialize(self, context, rng, warm):
++        return self.model.initialize(context, rng, warm)
++
++    def baseline(self, x, t):
++        return self.model.baseline(x, t)
++
++    def decode(self, x):
++        return self.model.decode(x)
++
++    def drift(self, x, t, context, guidance):
++        nominal = self.model.drift(x, t, context, guidance)
++        right = min(max(bisect_right(self.times, t), 1), len(self.times) - 1)
++        left = right - 1
++        fraction = (t - self.times[left]) / (self.times[right] - self.times[left])
++        correction = torch.lerp(self.values[left], self.values[right], fraction)
++        return nominal + self.strength * correction
++
++
++def run_directional_steering(model, context, guidance: str, correction: np.ndarray, *,
++                             seed: int, steps: int, solver: str, count: int,
++                             strength: float) -> TracedSample:
++    """Use exact solver-node times, same initializer/context and measured signatures.
++
++    The first four latent coordinates are immutable physical endpoint metadata.
++    At lambda=1 apply the full estimated direction, not anchor replacement.
++    """
++    nodes = signature_nodes(steps, count)
++    values = np.asarray(correction, dtype=np.float64)
++    if (not np.isfinite(strength) or not 0 <= strength <= 1
++            or values.shape != (count, model.codec.dimension)
++            or not np.isfinite(values).all() or np.any(values[:, :4] != 0)):
++        raise ValueError("Invalid directional strength, shape or endpoint correction")
++    if strength == 0:
++        return run_signature_sampling(model, context, guidance, seed=seed, steps=steps,
++                                      solver=solver, count=count)
++    tensor = torch.as_tensor(values, dtype=model.target_mean.dtype, device=model.target_mean.device)
++    if not bool(torch.isfinite(tensor).all()):
++        raise ValueError("Directional correction overflows model dtype")
++    field = _DirectionalField(model, tuple(i / steps for i in nodes), tensor, strength)
++    return run_signature_sampling(field, context, guidance, seed=seed, steps=steps,
++                                  solver=solver, count=count)
+diff --git a/docs/trajectory-flow-directional-steering.md b/docs/trajectory-flow-directional-steering.md
+new file mode 100644
+index 0000000..f4c7dff
+--- /dev/null
++++ b/docs/trajectory-flow-directional-steering.md
+@@ -0,0 +1,65 @@
++# LEACE paired directional steering (open-loop diagnostic)
++
++Freeze the existing CPU multi-time detector comparison, checkpoint, reference
++pairs, replay cache, K, thresholds and solver. The repair mode is independent
++of the detector configuration: use the same `--configuration` as the baseline.
++No detection source, stored signature or threshold is modified.
++
++For each flagged query, transform the raw signature and the matched development
++pair midpoints with the already fitted LEACE eraser. Retrieve K nearest paired
++midpoints by FP64 Euclidean distance (stable pair-order ties). Safe-only nominal
++anchors may still contribute to detection but cannot supply a repair direction.
++With beta > 0 in projected Euclidean units, normalize exp(-(d_i-min(d))/beta)
++and average the original, unprojected safe-minus-unsafe signature differences.
++The `directional_leace_nearest` mode retrieves only the closest paired
++midpoint under exactly the same projection and distance. Its correction is
++that pair's raw safe-minus-unsafe difference, with weight 1. It does not use
++beta or change detector K. Both modes use the same stable tie break and
++exclude unpaired safe-only anchors. No geometry/guidance matching or foreign
++anchor replay enters retrieval.
++
++Use the original query seed, context, guidance and actual integration grid.
++Interpolate the correction at the stored solver-node times (not evenly spaced
++fractional row indices). Apply b(x,t)+lambda*u(t) on standardized residuals;
++immutable endpoint metadata must have zero correction. Lambda=1 applies the
++whole correction, not anchor reconstruction. Observe the repaired signature
++on the actual accepted states and score it with the original detector; choose
++only the smallest joint-signature-accepted strength, never physical labels.
++Physical outcomes and failed rollouts are counted separately, including all
++flagged cases in denominators. Pair IDs, distances and weights are saved. The summary records repair K
++(1 for nearest, detector K for weighted) and beta (null for nearest).
++
++```bash
++uv run python -m backend.experiments.trajectory_flow.paired_detection_repair \
++  --anchor-comparison .cache/trajectory-anchor-comparison \
++  --configuration leace --checkpoint .cache/trained-safe-flow --sha256 "$SHA" \
++  --lambda-intervals 10 --anchor-field directional_leace --directional-beta 1.0 \
++  --threads 4 --output .cache/directional-leace-repair
++```
++
++For the single-pair baseline, change only the repair mode and output:
++
++```bash
++uv run python -m backend.experiments.trajectory_flow.paired_detection_repair \
++  --anchor-comparison .cache/trajectory-anchor-comparison \
++  --configuration leace --checkpoint .cache/trained-safe-flow --sha256 "$SHA" \
++  --lambda-intervals 10 --anchor-field directional_leace_nearest \
++  --threads 4 --output .cache/directional-leace-nearest-repair
++```
++
++Use the exact original thread count and detector configuration for comparisons
++with literal/transported steering, writing separate output directories. Beta=1
++is an unvalidated starting convention, not an optimized temperature. The
++existing runner evaluates the comparison's final_test cohort; if its outcomes
++have already informed method design, treat it as exploratory only. Freeze the
++mode, beta, K and grid before a fresh held-out study. No output conformal
++coverage, context disentanglement, physical improvement or speedup is claimed.
++Pairs use different seeds, so differences are not pure causal safety effects.
++The existing nominal detector thresholds are not a repaired-output certificate.
++
++```bash
++uv run pytest tests/unit/test_directional_steering.py \
++  tests/unit/test_mixed_steering.py tests/unit/test_mixed_anchor_selection.py \
++  tests/unit/test_trajectory_adaptive_anchors.py tests/unit/test_paired_detection_repair.py \
++  tests/integration/test_trajectory_anchor_comparison.py
++```
+diff --git a/tests/unit/test_directional_steering.py b/tests/unit/test_directional_steering.py
+new file mode 100644
+index 0000000..72dd030
+--- /dev/null
++++ b/tests/unit/test_directional_steering.py
+@@ -0,0 +1,113 @@
++"""Paired raw directions, erased retrieval and actual same-seed rollouts."""
++
++from types import SimpleNamespace
++
++import numpy as np
++import pytest
++import torch
++
++from backend.experiments.trajectory_flow.directional_selection import run_directional_selection
++from backend.src.trajectory_flow.adaptive_anchors import build_anchor_bank
++from backend.src.trajectory_flow.directional_steering import run_directional_steering
++from backend.src.trajectory_flow.trajectory_signatures import run_signature_sampling
++
++pytestmark = pytest.mark.unit
++
++
++def test_retrieval_uses_erased_midpoints_and_raw_matched_differences():
++    # Context is column 0; safety shifts column 1. Pair directions differ in magnitude.
++    safe = np.array([[[0., 2.]], [[2., 4.]], [[8., 3.]]])
++    unsafe = np.array([[[0., -2.]], [[2., -4.]], [[8., -3.]]])
++    bank = build_anchor_bank(safe, unsafe, ("s0", "s1", "s2"), ("u0", "u1", "u2"),
++                             k=2, method="euclidean", rcond=1e-10,
++                             extra_safe=np.array([[[0., 0.]]]), extra_safe_ids=("extra",))
++    mids = bank.eraser.transform(bank.midpoints[:bank.paired_count])
++    query = np.array([[0., 100.]])
++    result = run_directional_selection(bank, mids, query, beta=2.)
++    weights = np.array([1., np.exp(-1)]) / (1 + np.exp(-1))
++    assert result.pairs == (("s0", "u0"), ("s1", "u1"))
++    np.testing.assert_allclose(result.distances, [0., 2.], atol=1e-12)
++    np.testing.assert_allclose(result.weights, weights)
++    np.testing.assert_allclose(result.values, [[0., weights @ [4., 8.]]])
++    assert run_directional_selection(bank, mids, [[1., 0.]], beta=1.).pairs == result.pairs
++    with pytest.raises(ValueError):
++        run_directional_selection(bank, mids, query, beta=0.)
++    with pytest.raises(ValueError):
++        run_directional_selection(bank, mids, query, beta=1., mode="unknown")
++
++
++@pytest.mark.parametrize("beta", [.01, 100.])
++def test_nearest_direction_uses_single_matched_pair_without_changing_detector_k(beta):
++    safe = np.array([[[0., 2.]], [[2., 4.]], [[8., 3.]]])
++    unsafe = np.array([[[0., -2.]], [[2., -4.]], [[8., -3.]]])
++    bank = build_anchor_bank(safe, unsafe, ("s0", "s1", "s2"), ("u0", "u1", "u2"),
++                             k=2, method="euclidean", rcond=1e-10,
++                             extra_safe=np.array([[[2., 0.]]]), extra_safe_ids=("extra",))
++    mids = bank.eraser.transform(bank.midpoints[:bank.paired_count])
++    # A large safety component must not affect the nearest projected midpoint.
++    result = run_directional_selection(bank, mids, [[2., 100.]], beta=beta, mode="nearest")
++    assert result.pairs == (("s1", "u1"),)
++    assert result.weights == (1.,)
++    np.testing.assert_allclose(result.distances, [0.], atol=1e-12)
++    np.testing.assert_array_equal(result.values, safe[1] - unsafe[1])
++    assert bank.k == 2
++    # Midpoint ties are resolved by frozen pair order, exactly as weighted retrieval.
++    tie = run_directional_selection(bank, mids, [[1., 0.]], beta=beta, mode="nearest")
++    assert tie.pairs == (("s0", "u0"),)
++    weighted = run_directional_selection(bank, mids, [[2., 100.]], beta=2.)
++    assert weighted.pairs[0] == result.pairs[0]
++    assert len(weighted.pairs) == 2
++    assert not np.array_equal(weighted.values, result.values)
++
++
++class Field:
++    codec = SimpleNamespace(dimension=5)
++    target_mean = torch.zeros(1)
++
++    def assert_frozen(self):
++        pass
++
++    def encode(self, context):
++        return context
++
++    def initialize(self, context, rng, warm):
++        return torch.tensor([*context, rng.standard_normal()], dtype=torch.float32)
++
++    def drift(self, x, t, context, guidance):
++        return torch.cat((torch.zeros_like(x[:4]), x[4:] * .25 + context[0]))
++
++    def baseline(self, x, t):
++        return torch.zeros_like(x)
++
++    def decode(self, x):
++        return x.clone()
++
++
++@pytest.mark.parametrize("solver", ["euler", "heun"])
++def test_same_seed_actual_signatures_and_nonuniform_solver_nodes(solver):
++    model = Field()
++    context = (1., 2., 3., 4.)
++    args = dict(seed=17, steps=5, solver=solver, count=4)
++    nominal = run_signature_sampling(model, context, "nominal", **args)
++    # The actual times are [0, .2, .6, 1], not equally spaced.
++    direction = np.zeros((4, 5))
++    direction[:, -1] = [0., .2, .6, 1.]
++    zero = run_directional_steering(model, context, "nominal", direction, strength=0., **args)
++    full = run_directional_steering(model, context, "nominal", direction, strength=1., **args)
++    np.testing.assert_array_equal(zero.states, nominal.states)
++    np.testing.assert_array_equal(zero.signature, nominal.signature)
++    np.testing.assert_array_equal(full.states[0], nominal.states[0])
++    np.testing.assert_array_equal(full.states[:, :4], nominal.states[:, :4])
++    np.testing.assert_allclose(full.signature[:, -1], .25 * full.states[:, -1] + 1 + direction[:, -1], atol=1e-6)
++    assert full.states[-1, -1] > nominal.states[-1, -1]
++    assert not np.allclose(full.signature, nominal.signature + direction)
++    # Independent scalar recurrence checks interpolation at every solver evaluation.
++    x = float(nominal.states[0, -1])
++    for i in range(5):
++        t = i / 5
++        v = .25 * x + 1 + t
++        x += .2 * v if solver == "euler" else .1 * (v + .25 * (x + .2 * v) + 1 + t + .2)
++    assert full.states[-1, -1] == pytest.approx(x, abs=2e-6)
++    direction[0, 0] = 1.
++    with pytest.raises(ValueError, match="endpoint"):
++        run_directional_steering(model, context, "nominal", direction, strength=1., **args)

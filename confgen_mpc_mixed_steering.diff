@@ -1,0 +1,882 @@
+diff --git a/backend/experiments/trajectory_flow/mixed_anchor_repair.py b/backend/experiments/trajectory_flow/mixed_anchor_repair.py
+new file mode 100644
+index 0000000..da03701
+--- /dev/null
++++ b/backend/experiments/trajectory_flow/mixed_anchor_repair.py
+@@ -0,0 +1,232 @@
++"""Run the thesis-style same-seed mixed-steering experiment on frozen decisions."""
++
++import json
++import os
++import shutil
++import tempfile
++from collections import Counter
++from pathlib import Path
++
++import numpy as np
++import torch
++from threadpoolctl import threadpool_limits
++from tqdm.auto import tqdm
++
++from backend.experiments.trajectory_flow.anchor_data import iter_records, physical_fingerprint
++from backend.experiments.trajectory_flow.anchor_inputs import run_anchor_inputs
++from backend.experiments.trajectory_flow.bank_data import label_generated_reference
++from backend.experiments.trajectory_flow.mixed_anchor_selection import (
++    load_safe_providers,
++    run_mixed_anchor_selection,
++)
++from backend.experiments.trajectory_flow.mixed_anchor_sweep import (
++    joint_accepted,
++    replay_anchor,
++    run_mixed_anchor_sweep,
++)
++from backend.src.common.storage import (
++    calculate_file_sha256,
++    calculate_source_fingerprints,
++    relocate_path,
++    write_csv,
++)
++from backend.src.expert.scenes import Scene
++from backend.src.expert.storage import publish_record, read_record
++from backend.src.trajectory_flow.adaptive_anchors import CONFIGURATIONS, score_anchor_banks, selected_ids
++
++
++def _source(settings, key):
++    value = settings.get(key)
++    return None if value is None else relocate_path(value)
++
++
++def _decision(bank, signature, configuration, thresholds, saved):
++    scores = score_anchor_banks(bank, signature[None])[configuration]
++    ds, du = float(scores.safe[0]), float(scores.unsafe[0])
++    flags = {"safe_flag": ds > thresholds["r_safe"], "unsafe_flag": du <= thresholds["r_unsafe"],
++             "flagged": not joint_accepted(ds, du, thresholds)}
++    if (not np.allclose([ds, du], [saved["d_safe"], saved["d_unsafe"]], rtol=1e-8, atol=1e-8)
++            or any(saved[key] is not value for key, value in flags.items())
++            or any(saved[key] != value for key, value in selected_ids(bank, scores, 0).items())):
++        raise ValueError("Saved detector decision or retrieved bank differs from frozen scores")
++    return scores, flags["flagged"]
++
++
++def run_mixed_anchor_repair(comparison: Path, checkpoint: Path, output: Path, *,
++                            trusted_sha256: str, configuration: str, threads: int = 4,
++                            lambda_intervals: int = 10, anchor_field: str = "transported") -> dict:
++    """Freeze the original detector; evaluate every lambda including full steering.
++
++    No calibration/test labels enter anchor selection or schedule search. All
++    failure/infeasible cases remain in the denominators. Output is diagnostic
++    open-loop evaluation, not a deployed trajectory or conformal certificate.
++    """
++    if (configuration not in CONFIGURATIONS or type(threads) is not int or not 1 <= threads <= 32
++            or type(lambda_intervals) is not int or not 1 <= lambda_intervals <= 100
++            or anchor_field not in {"literal", "transported"}):
++        raise ValueError("Invalid mixed repair settings")
++    comparison, checkpoint, output = (p.resolve() for p in (comparison, checkpoint, output))
++    if read_record(comparison / "status.json")["status"] != "complete":
++        raise ValueError("Anchor comparison is incomplete")
++    experiment = read_record(comparison / "experiment.json")
++    reference = read_record(comparison / "reference.json")
++    settings = experiment["config"]
++    sources = {key: _source(settings, key) for key in
++               ("pairs", "suite", "config", "pair_config", "replay_cache", "nominal_safe")}
++    if (experiment["schema"] != "trajectory-anchor-comparison-v1"
++            or reference["schema"] != "trajectory-adaptive-reference-v1"
++            or reference["feature"] != "trajectory_signature" or settings["device"] != "cpu"
++            or settings["threads"] != threads or _source(settings, "checkpoint") != checkpoint
++            or settings["sha256"] != trusted_sha256 or reference["checkpoint_sha256"] != trusted_sha256
++            or sources["replay_cache"] is None):
++        raise ValueError("Mixed repair requires a matching CPU multi-time comparison and thread count")
++    if output.exists() or any(output == p or output in p.parents or p in output.parents
++                              for p in (comparison, checkpoint, *sources.values()) if p is not None):
++        raise ValueError("Output must be new and disjoint from all input artifacts")
++    # The previous comparison recorded the source hashes of the detection stages.
++    if calculate_source_fingerprints(list(experiment["implementation"])) != experiment["implementation"]:
++        raise ValueError("Comparison implementation changed; regenerate detector comparison")
++    thresholds = read_record(comparison / configuration / "calibration.json")
++    if (thresholds != read_record(comparison / "calibration.json")[configuration]
++            or not np.isfinite([thresholds["r_safe"], thresholds["r_unsafe"]]).all()
++            or min(thresholds["r_safe"], thresholds["r_unsafe"]) <= 0):
++        raise ValueError("Frozen threshold artifacts differ or are invalid")
++    sampling = read_record(comparison / "final_test" / "sampling.json")
++    scenes_path = sources["suite"] / "final_test" / "scenes.jsonl"
++    samples_path = comparison / "final_test" / "samples.jsonl"
++    decisions_path = comparison / configuration / "test_decisions.jsonl"
++    count = sampling["count"]
++    if (sampling["role"] != "final_test" or sampling["feature"] != reference["feature"]
++            or sampling["steps"] != reference["steps"] or sampling["solver"] != reference["solver"]
++            or sampling["signature_nodes"] != reference["signature_nodes"]
++            or type(count) is not int or not 1 <= count <= 20_000
++            or count * (lambda_intervals + 1) > 1_000_000):
++        raise ValueError("Final-test sampling contract or sweep budget differs")
++    source_paths = [scenes_path, samples_path, decisions_path, comparison / "experiment.json",
++                    comparison / "reference.json", comparison / "calibration.json",
++                    comparison / configuration / "calibration.json",
++                    comparison / "final_test" / "sampling.json"]
++    hashes = {str(path): calculate_file_sha256(path) for path in source_paths}
++    if (hashes[str(scenes_path)] != sampling["scenes_sha256"]
++            or hashes[str(samples_path)] != sampling["samples_sha256"]):
++        raise ValueError("Final-test sources changed")
++    strengths = tuple(float(x) for x in np.linspace(0, 1, lambda_intervals + 1))
++    torch.set_num_threads(threads)
++    output.parent.mkdir(parents=True, exist_ok=True)
++    staging = Path(tempfile.mkdtemp(prefix=f".{output.name}.", dir=output.parent))
++    try:
++        with threadpool_limits(limits=threads):
++            # Reuse the public input stage instead of reconstructing private
++            # bank selection logic. It also verifies the replay and nominal bank.
++            inputs = run_anchor_inputs(sources["pairs"], sources["suite"], checkpoint,
++                       sources["config"], sources["pair_config"], staging,
++                       trusted_sha256=trusted_sha256, feature=settings["feature"], k=settings["k"],
++                       method=settings["method"], rcond=settings["rcond"], device="cpu",
++                       replay_cache=sources["replay_cache"], signature_count=settings["signature_count"],
++                       nominal_safe=sources["nominal_safe"])
++            if (read_record(staging / "reference.json") != reference
++                    or inputs.suite_counts["final_test"] != count
++                    or inputs.suite_hashes["final_test"] != sampling["scenes_sha256"]):
++                raise ValueError("Reconstructed frozen bank or suite differs from comparison")
++            providers = load_safe_providers(sources["pairs"], sources["nominal_safe"], reference, inputs.bank)
++            guidance_by_name = {g.name: g for g in inputs.config.guidance}
++            counters = [Counter() for _ in strengths]
++            counts, seen, physical_seen = Counter(), set(), set(inputs.reference_physical_ids)
++            # Stream large results to staging, publishing only a complete run.
++            with (staging / "trajectories.jsonl").open("w", encoding="utf-8") as stream:
++                rows = zip(iter_records(scenes_path), iter_records(samples_path), iter_records(decisions_path), strict=True)
++                for index, (scene_row, sample, saved) in enumerate(tqdm(rows, total=count, desc="Mixed anchor steering", unit="scene")):
++                    sid, observation, name = scene_row["scenario_id"], scene_row["observation"], scene_row["guidance"]
++                    fingerprint = physical_fingerprint(observation)
++                    if (index >= count or sid in seen or fingerprint in physical_seen
++                            or sid != sample["scenario_id"] or sid != saved["scenario_id"]
++                            or scene_row["group_id"] != sample["group_id"] or sample["guidance"] != name
++                            or sample["label"] != saved["label"] or name not in guidance_by_name
++                            or scene_row["physical_fingerprint"] != physical_fingerprint(observation, name)
++                            or sample["physical_fingerprint"] != scene_row["physical_fingerprint"]):
++                        raise ValueError("Final-test identity or independence mismatch")
++                    seen.add(sid)
++                    physical_seen.add(fingerprint)
++                    scene, guidance = Scene.from_record(observation), guidance_by_name[name]
++                    path = np.asarray(sample["generated_trajectory"], dtype=np.float64)
++                    physical = label_generated_reference(scene, guidance, inputs.config, path)
++                    if physical["label"] != sample["label"]:
++                        raise ValueError("Original physical label changed")
++                    signature = np.asarray(sample["signature"], dtype=np.float64)
++                    scores, flagged = _decision(inputs.bank, signature, configuration, thresholds, saved)
++                    result = {"scenario_id": sid, "guidance": name, "original_seed": sample["seed"],
++                              "flagged": flagged, "before_label": physical["label"],
++                              "before_trajectory": path.tolist(), "before_safety_score": physical["safety_score"],
++                              "anchor_id": None, "anchor_seed": None, "selected_strength": None,
++                              "candidate_label": None, "after_label": physical["label"],
++                              "after_trajectory": path.tolist(), "after_safety_score": physical["safety_score"],
++                              "signature_accepted": not flagged, "repair_status": "not_flagged", "sweep": []}
++                    if flagged:
++                        counts["flagged"] += 1
++                        if physical["label"] == "unsafe":
++                            counts["flagged_unsafe"] += 1
++                        record = run_mixed_anchor_selection(inputs.bank, scores, signature, providers, observation, name)
++                        result["repair_status"] = "missing_compatible_anchor"
++                        if record is not None:
++                            result.update(anchor_id=record.sample_id, anchor_seed=record.seed)
++                            anchor = replay_anchor(inputs, record)
++                            sweep, chosen = run_mixed_anchor_sweep(inputs, scene, guidance, sample, anchor,
++                                                         thresholds, configuration, strengths, anchor_field)
++                            result.update(sweep=sweep, repair_status="repair_infeasible")
++                            for counter, candidate in zip(counters, sweep, strict=True):
++                                counter["evaluated"] += 1
++                                counter["signature_accepted"] += int(candidate["signature_accepted"])
++                                counter["physically_safe"] += int(candidate["label"] == "safe")
++                                counter["both"] += int(candidate["signature_accepted"] and candidate["label"] == "safe")
++                                counter["failed"] += int(candidate["error"] is not None)
++                                if physical["label"] == "unsafe":
++                                    counter["unsafe_to_safe"] += int(candidate["label"] == "safe")
++                            if chosen is not None:
++                                candidate = sweep[chosen]
++                                result.update(repair_status="signature_repaired", signature_accepted=True,
++                                              selected_strength=candidate["strength"], candidate_label=candidate["label"],
++                                              after_label=candidate["label"], after_trajectory=candidate["trajectory"],
++                                              after_safety_score=candidate["safety_score"])
++                        # No acceptance means diagnostic original only, never a release.
++                        counts["flagged_repaired_safe"] += int(result["signature_accepted"] and result["after_label"] == "safe")
++                        counts["unsafe_repaired_safe"] += int(physical["label"] == "unsafe" and result["signature_accepted"] and result["after_label"] == "safe")
++                    counts[result["repair_status"]] += 1
++                    counts[f"before_{physical['label']}"] += 1
++                    counts[f"after_{result['after_label']}"] += 1
++                    result["diagnostic_only"] = True
++                    stream.write(json.dumps(result, allow_nan=False, separators=(",", ":")) + "\n")
++            if len(seen) != count or any(calculate_file_sha256(Path(path)) != checksum for path, checksum in hashes.items()):
++                raise ValueError("Incomplete or changed repair input")
++            inputs.model.assert_frozen()
++            summary_rows = []
++            for strength, counter in zip(strengths, counters, strict=True):
++                denominator = counts["flagged"]
++                summary_rows.append({"lambda": strength, "flagged_n": denominator,
++                    **{key: counter[key] for key in ("evaluated", "signature_accepted", "physically_safe", "both", "failed", "unsafe_to_safe")},
++                    "missing_anchor": denominator - counter["evaluated"],
++                    "signature_acceptance_rate": counter["signature_accepted"] / denominator if denominator else None,
++                    "physical_safe_rate": counter["physically_safe"] / denominator if denominator else None,
++                    "unsafe_to_safe_rate": counter["unsafe_to_safe"] / counts["flagged_unsafe"] if counts["flagged_unsafe"] else None})
++            write_csv(staging / "lambda_sweep.csv", summary_rows)
++            report = {"schema": "trajectory-mixed-anchor-repair-v1", "status": "complete",
++                      "base_commit": "dd8af5ef5c6980c87a38a3d5a916147f6c29c49d",
++                      "configuration": configuration, "comparison": str(comparison),
++                      "checkpoint_sha256": trusted_sha256, "source_sha256": hashes,
++                      "implementation": calculate_source_fingerprints([
++                          "backend/experiments/trajectory_flow/mixed_anchor_repair.py",
++                          "backend/experiments/trajectory_flow/mixed_anchor_selection.py",
++                          "backend/experiments/trajectory_flow/mixed_anchor_sweep.py",
++                          "backend/src/trajectory_flow/mixed_steering.py"]),
++                      "anchor_field": anchor_field, "strengths": strengths, "threads": threads,
++                      "solver": inputs.solver, "steps": inputs.steps, "count": count, "counts": dict(counts),
++                      "selection": "nearest compatible retrieved safe anchor; minimum signature-accepted constant strength",
++                      "seed_policy": "same original seed for every strength; anchor seed only defines anchor transport",
++                      "trajectories_sha256": calculate_file_sha256(staging / "trajectories.jsonl"),
++                      "sweep_sha256": calculate_file_sha256(staging / "lambda_sweep.csv"),
++                      "not_a_safety_certificate": True}
++            publish_record(staging / "summary.json", report)
++            os.replace(staging, output)
++            return report
++    except BaseException:
++        shutil.rmtree(staging, ignore_errors=True)
++        raise
+diff --git a/backend/experiments/trajectory_flow/mixed_anchor_selection.py b/backend/experiments/trajectory_flow/mixed_anchor_selection.py
+new file mode 100644
+index 0000000..46a1a03
+--- /dev/null
++++ b/backend/experiments/trajectory_flow/mixed_anchor_selection.py
+@@ -0,0 +1,92 @@
++"""H1: load safe reference field providers and select the nearest compatible one."""
++
++from dataclasses import dataclass
++from pathlib import Path
++
++import numpy as np
++
++from backend.experiments.trajectory_flow.anchor_data import iter_records
++from backend.src.common.storage import calculate_file_sha256
++from backend.src.expert.storage import read_record
++from backend.src.trajectory_flow.adaptive_anchors import AnchorBank, ClassScores
++
++
++@dataclass(frozen=True)
++class SafeAnchorRecord:
++    sample_id: str
++    observation: dict
++    guidance: str
++    seed: int
++    path: np.ndarray
++
++
++def _record(observation, guidance, member):
++    path = np.asarray(member["generated_trajectory"], dtype=np.float64)
++    seed = member["seed"]
++    if (member["label"] != "safe" or member["validation"]["valid"] is not True
++            or type(seed) is not int or not 0 <= seed < 2**32
++            or path.ndim != 2 or path.shape[1] != 2 or not np.isfinite(path).all()):
++        raise ValueError("Invalid safe anchor provider")
++    return SafeAnchorRecord(member["sample_id"], observation, guidance, seed, path)
++
++
++def load_safe_providers(pairs: Path, nominal_safe: Path | None,
++                        reference: dict, bank: AnchorBank) -> dict[str, SafeAnchorRecord]:
++    """Read only safe members of already validated development artifacts."""
++    source = pairs / "pairs.jsonl"
++    if calculate_file_sha256(source) != reference["pairs_sha256"]:
++        raise ValueError("Reference pair file changed")
++    providers = {}
++    for row in iter_records(source):
++        item = _record(row["observation"], row["guidance"]["name"], row["valid"])
++        if item.sample_id in providers:
++            raise ValueError("Duplicate safe anchor")
++        providers[item.sample_id] = item
++    if calculate_file_sha256(source) != reference["pairs_sha256"]:
++        raise ValueError("Reference pair file changed while loading")
++    if nominal_safe is not None:
++        if (calculate_file_sha256(nominal_safe / "summary.json") != reference["nominal_safe_summary_sha256"]
++                or calculate_file_sha256(nominal_safe / "plan.json") != reference["nominal_safe_plan_sha256"]):
++            raise ValueError("Nominal safe reference receipts changed")
++        summary = read_record(nominal_safe / "summary.json")
++        # The input stage has already checked all batch receipts and hashes.
++        # Match only exact safe IDs in the frozen bank; reject extras/duplicates.
++        for index in range(summary["batch_count"]):
++            batch = nominal_safe / "batches" / f"batch-{index:05d}"
++            samples = batch / "samples.jsonl"
++            receipt = read_record(batch / "summary.json")
++            if (receipt["plan_sha256"] != reference["nominal_safe_plan_sha256"]
++                    or calculate_file_sha256(samples) != receipt["samples_sha256"]):
++                raise ValueError("Nominal safe batch changed")
++            for row in iter_records(samples):
++                item = _record(row["observation"], row["guidance"], row)
++                if item.sample_id in providers:
++                    raise ValueError("Duplicate nominal safe anchor")
++                providers[item.sample_id] = item
++            if calculate_file_sha256(samples) != receipt["samples_sha256"]:
++                raise ValueError("Nominal safe batch changed while reading")
++    if tuple(providers) != bank.safe_ids:
++        raise ValueError("Safe field providers do not match frozen bank order")
++    return providers
++
++
++def run_mixed_anchor_selection(bank: AnchorBank, scores: ClassScores, signature: np.ndarray,
++                               providers: dict[str, SafeAnchorRecord], observation: dict,
++                               guidance: str) -> SafeAnchorRecord | None:
++    """Equation (12): nearest in original RMS space, within retrieved safe bank.
++
++    Require the same track, guidance, and number of obstacles. No query label,
++    clearance, or final-test outcome participates in ranking or tie-breaking.
++    """
++    indices = (range(len(bank.safe)) if scores.safe_indices is None
++               else sorted(int(i) for i in scores.safe_indices[0]))
++    compatible = []
++    for index in indices:
++        item = providers[bank.safe_ids[index]]
++        if (item.guidance == guidance and item.observation.get("track") == observation.get("track")
++                and len(item.observation["obstacles"]) == len(observation["obstacles"])):
++            compatible.append(index)
++    if not compatible:
++        return None
++    distances = np.linalg.norm(bank.safe[compatible] - signature.ravel(), axis=1)
++    return providers[bank.safe_ids[compatible[int(np.argmin(distances))]]]
+diff --git a/backend/experiments/trajectory_flow/mixed_anchor_sweep.py b/backend/experiments/trajectory_flow/mixed_anchor_sweep.py
+new file mode 100644
+index 0000000..57597e3
+--- /dev/null
++++ b/backend/experiments/trajectory_flow/mixed_anchor_sweep.py
+@@ -0,0 +1,109 @@
++"""H1: evaluate all strengths of a single selected safe anchor on a query."""
++
++import numpy as np
++import torch
++
++from backend.experiments.trajectory_flow.anchor_data import context_from_scene
++from backend.experiments.trajectory_flow.bank_data import label_generated_reference
++from backend.experiments.trajectory_flow.mixed_anchor_selection import SafeAnchorRecord
++from backend.src.expert.scenes import Scene
++from backend.src.trajectory_flow.adaptive_anchors import score_anchor_banks
++from backend.src.trajectory_flow.mixed_steering import SteeringAnchor, run_mixed_steering
++from backend.src.trajectory_flow.trajectory_signatures import run_signature_sampling
++
++PATH_ATOL = 1e-6
++TRANSPORT_ATOL = 5e-5
++SIGNATURE_ATOL = 1e-6
++
++
++def _check_replay(actual, expected, atol, message):
++    expected = np.asarray(expected, dtype=np.float64)
++    if (actual.shape != expected.shape or not np.isfinite(expected).all()
++            or not np.allclose(actual, expected, rtol=0, atol=atol)):
++        raise ValueError(message)
++
++
++def replay_anchor(inputs, record: SafeAnchorRecord) -> SteeringAnchor:
++    """Replay a retained safe seed; verify both its path and bank signature."""
++    model = inputs.model
++    context = context_from_scene(Scene.from_record(record.observation), inputs.config)
++    trace = run_signature_sampling(model, context, record.guidance, seed=record.seed,
++                                  steps=inputs.steps, solver=inputs.solver,
++                                  count=inputs.signature_count)
++    _check_replay(trace.sample.reference, record.path, PATH_ATOL, "Safe anchor path replay differs")
++    index = inputs.bank.safe_ids.index(record.sample_id)
++    _check_replay(trace.signature, inputs.bank.safe[index].reshape(inputs.bank.shape),
++                  SIGNATURE_ATOL, "Safe anchor signature replay differs")
++    def tensor(value):
++        return torch.as_tensor(value, dtype=model.target_mean.dtype, device=model.target_mean.device)
++    return SteeringAnchor(record.sample_id, context, record.guidance, record.seed,
++                          tensor(trace.states[0]), tensor(trace.states[-1]))
++
++
++def joint_accepted(ds: float, du: float, thresholds: dict) -> bool:
++    return ds <= thresholds["r_safe"] and du > thresholds["r_unsafe"]
++
++
++def choose_strength(candidates: list[dict]) -> int | None:
++    """Constant schedules: integrated steering equals lambda. No label oracle."""
++    feasible = [(item["strength"], index) for index, item in enumerate(candidates)
++                if item["signature_accepted"] is True]
++    return min(feasible)[1] if feasible else None
++
++
++def run_mixed_anchor_sweep(inputs, scene, guidance, sample, anchor: SteeringAnchor,
++                           thresholds: dict, configuration: str, strengths: tuple[float, ...],
++                           mode: str) -> tuple[list[dict], int | None]:
++    """Re-integrate on actual states, not affine interpolation of stored signatures."""
++    if (not 2 <= len(strengths) <= 101 or strengths[0] != 0 or strengths[-1] != 1
++            or not np.isfinite(strengths).all() or np.any(np.diff(strengths) <= 0)):
++        raise ValueError("Strength grid must be strictly increasing from 0 to 1")
++    model, config = inputs.model, inputs.config
++    context = context_from_scene(scene, config)
++    traces, candidates = [], []
++    # Replaying the original seed is an integrity check, not a new seed search.
++    with torch.inference_mode():
++        initial = model.initialize(context, np.random.default_rng(sample["seed"]), None)
++        target = torch.cat((initial[:4], anchor.terminal[4:]))
++        target_path = model.decode(target).detach().cpu().numpy().astype(np.float64)
++    for strength in strengths:
++        item = {"strength": strength, "integrated_strength": strength,
++                "signature_accepted": False, "error": None, "label": None,
++                "safety_score": None, "d_safe": None, "d_unsafe": None,
++                "minimum_obstacle_clearance_m": None, "trajectory": None,
++                "full_anchor_path_error_m": None}
++        try:
++            trace = run_mixed_steering(model, context, guidance.name, anchor,
++                        seed=sample["seed"], steps=inputs.steps, solver=inputs.solver,
++                        count=inputs.signature_count, strength=strength, mode=mode)
++        except (ValueError, RuntimeError, ArithmeticError) as failure:
++            if strength == 0:
++                raise
++            item["error"] = str(failure)[:200]
++            candidates.append(item)
++            continue
++        path = trace.sample.reference
++        if strength == 0:
++            _check_replay(path, sample["generated_trajectory"], PATH_ATOL, "Nominal path replay differs")
++            _check_replay(trace.signature, sample["signature"], SIGNATURE_ATOL, "Nominal signature replay differs")
++        if strength == 1:
++            item["full_anchor_path_error_m"] = float(np.max(np.abs(path - target_path)))
++            if mode == "transported":
++                _check_replay(path, target_path, TRANSPORT_ATOL, "Full steering did not reproduce transported anchor")
++        # Score before using physical labels. Physical validation is an independent
++        # outcome measurement, not an oracle for selecting a repair amplitude.
++        traces.append((len(candidates), trace.signature))
++        physical = label_generated_reference(scene, guidance, config, path)
++        item.update(trajectory=path.tolist(), label=physical["label"],
++                    safety_score=physical["safety_score"],
++                    minimum_obstacle_clearance_m=physical["minimum_obstacle_clearance_m"])
++        candidates.append(item)
++    scores = score_anchor_banks(inputs.bank, np.stack([value for _, value in traces]))[configuration]
++    for j, (index, _) in enumerate(traces):
++        ds, du = float(scores.safe[j]), float(scores.unsafe[j])
++        candidates[index].update(d_safe=ds, d_unsafe=du,
++                                 signature_accepted=joint_accepted(ds, du, thresholds))
++    if candidates[0]["signature_accepted"]:
++        raise ValueError("Originally flagged nominal replay now passes detector")
++    model.assert_frozen()
++    return candidates, choose_strength(candidates)
+diff --git a/backend/src/trajectory_flow/mixed_steering.py b/backend/src/trajectory_flow/mixed_steering.py
+new file mode 100644
+index 0000000..b212135
+--- /dev/null
++++ b/backend/src/trajectory_flow/mixed_steering.py
+@@ -0,0 +1,92 @@
++"""Same-seed mixed drift sampling, with endpoint-preserving anchor transport."""
++
++from dataclasses import dataclass
++
++import numpy as np
++import torch
++
++from backend.src.trajectory_flow.trajectory_signatures import (
++    TracedSample,
++    run_signature_sampling,
++)
++
++
++@dataclass(frozen=True)
++class SteeringAnchor:
++    sample_id: str
++    context: object
++    guidance: str
++    seed: int
++    initial: torch.Tensor
++    terminal: torch.Tensor
++
++
++class _MixedField:
++    """Sampler-compatible field; only the spline residual is transported.
++
++    For delta=q0-a0, T_t(x)=x-(1-t)delta and
++    b_a^q(x,t)=b_a(T_t(x),t)-delta on residual coordinates.
++    Endpoint metadata always belongs to the query on the integrated path.
++    """
++
++    def __init__(self, model, anchor: SteeringAnchor, strength: float, mode: str):
++        self.model, self.anchor = model, anchor
++        self.strength, self.mode = strength, mode
++        self.target_mean, self.codec = model.target_mean, model.codec
++        self.delta = None
++
++    def assert_frozen(self):
++        self.model.assert_frozen()
++
++    def encode(self, observation):
++        return self.model.encode(observation)
++
++    def initialize(self, context, rng, warm):
++        x = self.model.initialize(context, rng, warm)
++        self.delta = x[4:] - self.anchor.initial[4:]
++        return x
++
++    def baseline(self, x, t):
++        return self.model.baseline(x, t)
++
++    def decode(self, x):
++        return self.model.decode(x)
++
++    def drift(self, x, t, context, guidance):
++        if self.strength == 0:
++            return self.model.drift(x, t, context, guidance)
++        # Evaluate an actual frozen conditional drift, not an interpolated
++        # signature or a velocity from a historical physical path.
++        anchor_x = torch.cat((self.anchor.initial[:4], x[4:]))
++        if self.mode == "transported":
++            anchor_x = torch.cat((anchor_x[:4], x[4:] - (1.0 - t) * self.delta))
++        value = self.model.drift(anchor_x, t, self.anchor.context, self.anchor.guidance)
++        if self.mode == "transported":
++            value = torch.cat((torch.zeros_like(value[:4]), value[4:] - self.delta))
++        if self.strength == 1:
++            return value
++        nominal = self.model.drift(x, t, context, guidance)
++        return (1.0 - self.strength) * nominal + self.strength * value
++
++
++def run_mixed_steering(model, context, guidance: str, anchor: SteeringAnchor, *,
++                       seed: int, steps: int, solver: str, count: int,
++                       strength: float, mode: str = "transported") -> TracedSample:
++    """Integrate one constant schedule with the original seed and time grid.
++
++    Literal mode evaluates b_a on the same residual coordinates as b_c.
++    Transported mode additionally aligns distinct reference initializations.
++    At full strength the latter reproduces the anchor's final residual (up to
++    solver roundoff), decoded with the query's physical endpoint metadata.
++    """
++    if not np.isfinite(strength) or not 0 <= strength <= 1:
++        raise ValueError("Steering strength must be in [0,1]")
++    if mode not in {"literal", "transported"}:
++        raise ValueError("Unknown anchor field mode")
++    for state in (anchor.initial, anchor.terminal):
++        if (state.shape != (model.codec.dimension,) or not bool(torch.isfinite(state).all())
++                or state.device != model.target_mean.device or state.dtype != model.target_mean.dtype):
++            raise ValueError("Anchor state incompatible with frozen model")
++    field = _MixedField(model, anchor, strength, mode)
++    return run_signature_sampling(field, context, guidance, seed=seed, steps=steps,
++                                  solver=solver, count=count)
+diff --git a/docs/trajectory-flow-mixed-steering.md b/docs/trajectory-flow-mixed-steering.md
+new file mode 100644
+index 0000000..47dffaa
+--- /dev/null
++++ b/docs/trajectory-flow-mixed-steering.md
+@@ -0,0 +1,114 @@
++# Mixed steering toward a retrieved safe anchor
++
++Base: `mpc_integration` at `dd8af5ef5c6980c87a38a3d5a916147f6c29c49d`.
++This replaces the default `--anchor-comparison` repair CLI's independent reseed
++with a constant-strength mixed field sweep. `--legacy-reseed` retains the old
++baseline; the historical 4x experiment is unchanged. No model retraining,
++paired-data regeneration, new reference seed search or detector recalibration.
++
++## Mathematical contract
++
++For an originally flagged query, retain its frozen detector configuration.
++Use the safe IDs retrieved for that query (all safe IDs for `fixed`), discard
++incompatible providers (same track, guidance, obstacle count), and select the
++nearest remaining safe signature in **original** Frobenius/sqrt(J) space,
++with frozen bank order breaking ties. LEACE affects retrieval, not this
++ranking or scoring. The word safest means a physically validated safe
++reference nearest to the query (thesis equation 12), not a posterior safety
++probability. No compatible anchor means abstention; do not silently widen K.
++
++The paired generator stored a different seed/context for each historical
++anchor. Equation (13)'s literal mixture of learned conditional drifts is
++available with `--anchor-field literal`. Both fields act on the same spline
++residual state and the original query seed is fixed. Lambda=1 means the full
++anchor drift, **not** necessarily the historical path when initial states differ.
++
++The default `--anchor-field transported` is an explicit extension for the
++requested full-anchor endpoint. On normalized spline residual coordinates let
++`delta = q0 - a0`, where `q0` and `a0` are the query and selected anchor initial
++residuals. Define `T_t(q)=q-(1-t)*delta`. The transported field is
++
++```
++b_a^q(q,t) = b_a(T_t(q),t) - delta
++b_mix(q,t) = (1-lambda)*b_c(q,t) + lambda*b_a^q(q,t)
++```
++
++The anchor drift uses its own original condition and guidance; the query's
++first four latent endpoint coordinates never move. With lambda=1, `T_t(q(t))`
++solves the anchor ODE from `a0` and `q(1)=a(1)` on residuals. Euler and Heun
++also respect this affine time-dependent transform up to floating-point
++roundoff. Decode those anchor residuals relative to the live query's endpoints
++and track reference. This is an endpoint-preserving **anchor shape transfer**,
++not copying absolute xy coordinates from another scene. It need not be safe
++in the query context. The source anchor is replayed and compared to its
++stored path/signature; full-strength output is checked against the transferred
++anchor path (5e-5 m absolute numerical tolerance). Nominal replay must match
++its saved path within 1e-6 m and signature within 1e-6 in drift units. Any
++integrity mismatch aborts publication, rather than silently changing seeds.
++
++The existing detector uses trajectory-dependent probes. Equation (14)'s
++linear interpolation of two stored signatures is valid only at common fixed
++spatial probes, not at states visited by different generations. Consequently
++we integrate each candidate with the same solver, original seed, time nodes
++and frozen weights, measuring mixed-minus-null drift on the actual visited
++states. Adaptive banks are re-retrieved for each candidate using the same
++frozen retrieval method and the same detector thresholds. The selected anchor
++field itself does not change within the sweep.
++
++Evaluate all constant amplitudes `0,1/M,...,1` even if an earlier candidate
++passes. Signature acceptance is `d_safe <= r_safe AND d_unsafe > r_unsafe`.
++Choose the smallest accepted amplitude (integrated strength for constant
++profiles), without assuming monotonicity. Physical labels, clearance and
++safety scores are independent outcome measurements, **never** the selection
++criterion. An infeasible case keeps the nominal path for diagnostic accounting
++only, not release. The selected path can be physically invalid; this is an
++open-loop experiment, not a release policy, not online MPC execution and not
++output conformal calibration. A separate output calibration set and frozen
++repair pipeline are required by thesis sections 6–7. The final test must not
++be used to tune K, strength grid, compatibility rules or anchor-field mode
++and then report the same test as independent evidence.
++
++## Run
++
++Reuse a completed CPU multi-time comparison, its original checkpoint, pairs,
++replay cache, scenario suite and optional nominal safe bank. Use identical
++threads as the comparison. The runner reloads its frozen reference bank from
++these paths and verifies reference receipts, model and detector scores.
++
++```bash
++uv run python -m backend.experiments.trajectory_flow.paired_detection_repair \
++  --anchor-comparison .cache/trajectory-anchor-comparison \
++  --configuration pair_mean \
++  --checkpoint .cache/trained-safe-flow --sha256 "$SHA" \
++  --lambda-intervals 10 --anchor-field transported --threads 4 \
++  --output .cache/mixed-repair-pair-mean
++```
++
++Use separate outputs for `fixed`, `pair_mean`, `leace` and (if predeclared)
++`literal`. `--lambda-intervals 20` evaluates 21 strengths with increments .05.
++Every flagged case with a compatible anchor runs M+1 same-seed rollouts plus
++one verified anchor replay. Unflagged cases remain unchanged. The default
++sweep has 11 amplitudes. Source artifacts are read-only. The output is
++published atomically after all cases finish; interruption requires rerunning
++this stage. Existing checkpointed sampler and signature replay source hashes
++are unchanged, so previous caches remain valid.
++
++- `lambda_sweep.csv`: per-lambda counts, joint signature acceptance, physical
++  validity, unsafe-to-safe conversion, and missing-anchor/failure counts. Rates
++  use all originally flagged scenes (unsafe-to-safe uses all flagged unsafe).
++- `trajectories.jsonl`: original seed/path/label, anchor ID and seed, per-lambda
++  paths/scores/labels, selected strength, selected path and infeasible status.
++- `reference.json`, `summary.json`: frozen reference receipt, hashes, counts,
++  settings, implementation fingerprints and numeric policy.
++
++## Checks
++
++```bash
++uv run pytest tests/unit/test_mixed_steering.py \
++  tests/unit/test_mixed_anchor_selection.py tests/unit/test_paired_detection_repair.py
++```
++
++The full-strength endpoint identity is tested for both Euler and Heun. Run a
++small real-checkpoint pilot on independently generated development scenes before
++committing a full final-test study; runtime and memory depend on anchor count,
++sweep size, and the fraction flagged.
+diff --git a/tests/unit/test_mixed_anchor_selection.py b/tests/unit/test_mixed_anchor_selection.py
+new file mode 100644
+index 0000000..8a04e7a
+--- /dev/null
++++ b/tests/unit/test_mixed_anchor_selection.py
+@@ -0,0 +1,40 @@
++"""Nearest safe anchor and finite joint acceptance semantics."""
++
++from types import SimpleNamespace
++
++import numpy as np
++import pytest
++
++from backend.experiments.trajectory_flow.mixed_anchor_selection import (
++    SafeAnchorRecord, run_mixed_anchor_selection,
++)
++from backend.experiments.trajectory_flow.mixed_anchor_sweep import choose_strength, joint_accepted
++
++pytestmark = pytest.mark.unit
++
++
++def test_nearest_compatible_in_retrieved_subset():
++    observation = {"track": {"layout": "silverstone"}, "obstacles": [{}]}
++    bank = SimpleNamespace(safe=np.array([[0., 0.], [1., 0.], [2., 0.]]),
++                           safe_ids=("a", "b", "c"))
++    providers = {key: SafeAnchorRecord(key, observation, name, 1, np.zeros((2, 2)))
++                 for key, name in zip(bank.safe_ids, ("right", "left", "left"), strict=True)}
++    query = np.array([[0., 0.]])
++    scores = SimpleNamespace(safe_indices=np.array([[2, 0]]))
++    assert run_mixed_anchor_selection(bank, scores, query, providers, observation, "left").sample_id == "c"
++    scores.safe_indices = None
++    assert run_mixed_anchor_selection(bank, scores, query, providers, observation, "left").sample_id == "b"
++    assert run_mixed_anchor_selection(bank, scores, query, providers, observation, "nominal") is None
++
++
++def test_closed_unsafe_boundary_and_nonmonotone_search():
++    thresholds = {"r_safe": 1., "r_unsafe": 2.}
++    assert not joint_accepted(1., 2., thresholds)
++    assert joint_accepted(1., 2.01, thresholds)
++    assert not joint_accepted(1.01, 3., thresholds)
++    candidates = [dict(strength=x, signature_accepted=ok, label=label)
++                  for x, ok, label in [(0., False, "unsafe"), (.2, True, "unsafe"),
++                                       (.6, False, "safe"), (1., True, "safe")]]
++    assert choose_strength(candidates) == 1  # physical labels never select the amplitude
++    assert choose_strength([candidates[0]]) is None
++    assert choose_strength([candidates[0], candidates[-1]]) == 1
+diff --git a/tests/unit/test_mixed_steering.py b/tests/unit/test_mixed_steering.py
+new file mode 100644
+index 0000000..5073d36
+--- /dev/null
++++ b/tests/unit/test_mixed_steering.py
+@@ -0,0 +1,73 @@
++"""Mixed flow endpoints, original seed, and nonmonotone joint search."""
++
++from types import SimpleNamespace
++
++import numpy as np
++import pytest
++import torch
++
++from backend.src.trajectory_flow.mixed_steering import SteeringAnchor, run_mixed_steering
++from backend.src.trajectory_flow.trajectory_signatures import run_signature_sampling
++
++pytestmark = pytest.mark.unit
++
++
++class Field:
++    codec = SimpleNamespace(dimension=6)
++    target_mean = torch.zeros(1)
++
++    def assert_frozen(self):
++        pass
++
++    def encode(self, context):
++        return context
++
++    def initialize(self, context, rng, warm):
++        return torch.tensor([*context[:4], *rng.standard_normal(2)], dtype=torch.float32)
++
++    def drift(self, x, t, context, guidance):
++        return torch.cat((torch.zeros_like(x[:4]), 0.3 * x[4:] + context[4] * (1 + t)))
++
++    def baseline(self, x, t):
++        return torch.cat((torch.zeros_like(x[:4]), 0.1 * x[4:]))
++
++    def decode(self, x):
++        return x.clone()
++
++
++@pytest.mark.parametrize("solver", ["euler", "heun"])
++def test_full_transport_matches_anchor_residual_and_preserves_query_metadata(solver):
++    model = Field()
++    context = (1., 2., 3., 4., .5)
++    reference = (5., 6., 7., 8., -.3)
++    args = dict(steps=32, solver=solver, count=9)
++    original = run_signature_sampling(model, context, "nominal", seed=7, **args)
++    safe = run_signature_sampling(model, reference, "nominal", seed=19, **args)
++    anchor = SteeringAnchor("safe", reference, "nominal", 19,
++                            torch.tensor(safe.states[0], dtype=torch.float32),
++                            torch.tensor(safe.states[-1], dtype=torch.float32))
++    zero = run_mixed_steering(model, context, "nominal", anchor, seed=7, strength=0, **args)
++    full = run_mixed_steering(model, context, "nominal", anchor, seed=7, strength=1, **args)
++    mid = run_mixed_steering(model, context, "nominal", anchor, seed=7, strength=.5, **args)
++    literal = run_mixed_steering(model, context, "nominal", anchor, seed=7, strength=1,
++                                 mode="literal", **args)
++    np.testing.assert_array_equal(zero.states, original.states)
++    np.testing.assert_array_equal(zero.signature, original.signature)
++    np.testing.assert_array_equal(mid.states[0], original.states[0])
++    np.testing.assert_array_equal(full.states[0], original.states[0])
++    np.testing.assert_allclose(full.states[-1, 4:], safe.states[-1, 4:], atol=2e-6, rtol=0)
++    np.testing.assert_array_equal(full.states[:, :4], original.states[:, :4])
++    assert not np.allclose(literal.states[-1, 4:], safe.states[-1, 4:])
++    assert not np.allclose(mid.signature, zero.signature)
++    # Full-field signature is evaluated on transported states, not copied.
++    assert not np.array_equal(full.signature, safe.signature)
++
++
++def test_reject_invalid_strength_and_mode():
++    model = Field()
++    state = torch.zeros(6)
++    anchor = SteeringAnchor("safe", (0.,)*5, "nominal", 0, state, state)
++    for strength, mode in ((1.1, "transported"), (-.1, "literal"), (.5, "wrong")):
++        with pytest.raises(ValueError):
++            run_mixed_steering(model, (0.,)*5, "nominal", anchor, seed=0,
++                               steps=4, solver="euler", count=3, strength=strength, mode=mode)
+diff --git a/backend/experiments/trajectory_flow/paired_detection_repair.py b/backend/experiments/trajectory_flow/paired_detection_repair.py
+--- a/backend/experiments/trajectory_flow/paired_detection_repair.py
++++ b/backend/experiments/trajectory_flow/paired_detection_repair.py
+@@ -15,9 +15,9 @@
+ No closed-loop tracking claim is made.
+ 
+ With --anchor-comparison, consume one completed trajectory-anchor detection
+-result instead of the 4x data. Each flagged path gets one independent
+-same-context/guidance flow sample; only physically valid candidates replace
+-the original path. This mode does not steer toward a retrieved anchor.
++result instead of the 4x data. Sweep mixed steering toward a retrieved safe
++anchor with the original seed, including lambda=1. Use --legacy-reseed for
++the historical independent-seed replacement baseline.
+ """
+ 
+ import argparse
+@@ -614,18 +614,36 @@
+ 
+     parser.add_argument("--configuration", choices=("fixed", "pair_mean", "leace"))
+     parser.add_argument("--sha256", help="Trusted anchor-comparison checkpoint weights SHA-256")
+-    parser.add_argument("--repair-seed", type=int, default=20270114)
++    parser.add_argument("--repair-seed", type=int, default=20270114,
++                        help="Seed for the legacy reseed baseline only")
++    parser.add_argument("--legacy-reseed", action="store_true",
++                        help="Run the historical independent-seed replacement baseline")
++    parser.add_argument("--lambda-intervals", type=int, default=10,
++                        help="Number of equal intervals over the full [0,1] strength sweep")
++    parser.add_argument("--anchor-field", choices=("literal", "transported"), default="transported",
++                        help="Literal drift mixture or endpoint-preserving anchor transfer")
+     parser.add_argument("--threads", type=int, default=4)
+     args = parser.parse_args(argv)
+     if args.anchor_comparison is not None:
+         if (args.configuration is None or args.sha256 is None
+                 or args.checkpoint is None or args.output is None):
+             parser.error("Anchor repair requires --configuration, --checkpoint, --sha256 and --output")
+-        result = run_anchor_repair(
+-            args.anchor_comparison, args.checkpoint, args.output,
+-            trusted_sha256=args.sha256, configuration=args.configuration,
+-            repair_seed=args.repair_seed, threads=args.threads,
+-        )
++        if args.legacy_reseed:
++            result = run_anchor_repair(
++                args.anchor_comparison, args.checkpoint, args.output,
++                trusted_sha256=args.sha256, configuration=args.configuration,
++                repair_seed=args.repair_seed, threads=args.threads,
++            )
++        else:
++            from backend.experiments.trajectory_flow.mixed_anchor_repair import (
++                run_mixed_anchor_repair,
++            )
++            result = run_mixed_anchor_repair(
++                args.anchor_comparison, args.checkpoint, args.output,
++                trusted_sha256=args.sha256, configuration=args.configuration,
++                threads=args.threads, lambda_intervals=args.lambda_intervals,
++                anchor_field=args.anchor_field,
++            )
+         print(json.dumps(result, indent=2))
+         return 0
+     result = run_experiment(
+diff --git a/docs/trajectory-flow-adaptive-anchor-comparison.md b/docs/trajectory-flow-adaptive-anchor-comparison.md
+--- a/docs/trajectory-flow-adaptive-anchor-comparison.md
++++ b/docs/trajectory-flow-adaptive-anchor-comparison.md
+@@ -229,11 +229,11 @@
+ ## Repair flagged final-test paths
+ 
+ After a comparison reports `status: complete`, the paired repair runner can
+-consume one detector's frozen decisions. This mode samples one new seed in the
+-same scene and guidance for each flagged path, validates the candidate, and
+-adopts it only if physically valid. It records the original, candidate and
+-after labels and paths; an unsafe or failed candidate leaves the original in
+-place. It does not steer toward a retrieved anchor or claim closed-loop safety.
++consume one detector's frozen decisions. The default is now the same-seed
++mixed steering sweep toward a compatible retrieved safe anchor. See
++[mathematical contract and run instructions](trajectory-flow-mixed-steering.md).
++The original independent-seed baseline remains available with `--legacy-reseed`.
++Neither mode claims closed-loop safety.
+ 
+ ```bash
+ uv run python -m backend.experiments.trajectory_flow.paired_detection_repair \
+@@ -241,7 +241,7 @@
+   --configuration pair_mean \
+   --checkpoint .cache/trained-safe-flow \
+   --sha256 22f515da23e0c89b791377504b980a131079e8f57101269f5733b32d819d2186 \
+-  --repair-seed 20270114 --threads 4 \
++  --lambda-intervals 10 --anchor-field transported --threads 4 \
+   --output .cache/trajectory-anchor-repair-20270110-pair-mean
+ ```
+ 
