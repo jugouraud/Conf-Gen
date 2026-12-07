@@ -27,43 +27,74 @@ def build_reference_spline(scene: LocalScene, duration: float, amplitude: float,
 
 def run_local_reference_sampling(scene: LocalScene, rng: np.random.Generator,
                                  settings, vehicle, *, grid: Grid | None = None) -> tuple[list[dict], Counter]:
-    """Balanced attempt budget by deviation sign; retain distinct feasible paths."""
+    """Prefer feasible zero-detour references, then search increasing deviations.
+
+    A zero amplitude preserves initial heading and steering, so an off-axis
+    goal still requires a smooth lateral transition. Scenario names never
+    determine whether a detour is necessary.
+    """
     accepted, rejected = [], Counter()
     duration = settings.horizon * settings.dt
-    def attempt(side: int) -> bool:
-        # Clear scenes have no reason to introduce a lateral detour. Their
-        # nominal references should remain straight from start to goal.
-        amplitude = 0.0 if scene.scenario == "clear" else side * rng.uniform(*settings.lateral_deviation)
-        if scene.scenario == "passage":
-            amplitude *= 0.45
-        path = build_reference_spline(scene, duration, amplitude,
-                                      rng.uniform(-settings.speed_variation, settings.speed_variation),
-                                      rng.uniform(-0.6, 0.6))
+    quota = settings.references_per_scene
+
+    def candidate(amplitude: float, speed_shape: float, skew: float) -> dict | None:
+        path = build_reference_spline(scene, duration, amplitude, speed_shape, skew)
         info, states = run_reference_validation(scene, path, settings, vehicle, grid=grid)
         if states is None:
             rejected[info["reason"]] += 1
-            return False
-        if any(np.max(np.linalg.norm(states[:, :2] - row["states"][:, :2], axis=1))
-               < settings.minimum_path_difference for row in accepted):
-            rejected["duplicate_path"] += 1
-            return False
-        accepted.append({"states": states,
-                         "coefficients": np.stack([np.pad(p.coef, (0, 8-len(p.coef))) for p in path]),
-                         "deviation_side": side, "amplitude_m": float(amplitude), **info})
-        return True
+            return None
+        return {"states": states,
+                "coefficients": np.stack([np.pad(p.coef, (0, 8-len(p.coef))) for p in path]),
+                "deviation_side": int(np.sign(amplitude)), "amplitude_m": float(amplitude), **info}
 
-    for side in (scene.preferred_side, -scene.preferred_side):
-        found = 0
-        for _ in range(settings.candidates_per_side):
-            if found == settings.references_per_scene // 2:
+    def retain(row: dict) -> None:
+        if len(accepted) == quota:
+            rejected["not_selected"] += 1
+        elif any(np.max(np.linalg.norm(row["states"][:, :2] - other["states"][:, :2], axis=1))
+                 < settings.minimum_path_difference for other in accepted):
+            rejected["duplicate_path"] += 1
+        else:
+            accepted.append(row)
+
+    # Test the nominal speed profile first. Additional direct references vary
+    # longitudinal timing, not the detour amplitude.
+    budget = settings.candidates_per_side
+    speed_offset = settings.speed_variation * rng.choice((-1, 1))
+    direct_budget = max(quota, budget) if speed_offset else 1
+    for i in range(direct_budget):
+        speed_shape = ((0., speed_offset, -speed_offset)[i] if i < 3 else
+                       rng.uniform(-settings.speed_variation, settings.speed_variation))
+        row = candidate(0., speed_shape, 0.)
+        if row is not None:
+            retain(row)
+            if len(accepted) == quota:
                 break
-            found += int(attempt(side))
-    # Some scenes allow only one side. Retain the true side, with distinct
-    # speed/clearance alternatives. Mirroring balances the exported cohort.
-    if len(accepted) < settings.references_per_scene:
-        sides = tuple(dict.fromkeys(row["deviation_side"] for row in accepted)) or (scene.preferred_side, -scene.preferred_side)
-        for _ in range(settings.candidates_per_side):
-            if len(accepted) == settings.references_per_scene:
-                break
-            attempt(int(rng.choice(sides)))
+    if accepted:
+        # Never invent a detour merely to fill a diversity quota. The dataset
+        # orchestrator rejects an incomplete scene and samples a fresh one.
+        return accepted, rejected
+
+    # Search both sides at each increasing amplitude. The existing lower
+    # deviation setting is a search breakpoint, not a mandatory detour size.
+    low, high = settings.lateral_deviation
+    small = budget // 2
+    amplitudes = np.r_[np.linspace(0., low, small + 1)[1:],
+                       np.linspace(low, high, budget - small + 1)[1:]]
+    # Within the same search tier, prefer shorter paths, then lower sampled
+    # steering effort and steering-rate effort. No global optimum is claimed.
+    def efficiency(row: dict) -> tuple[float, float, float]:
+        states = row["states"]
+        return (float(np.linalg.norm(np.diff(states[:, :2], axis=0), axis=1).sum()),
+                float(np.mean(states[:, 4] ** 2)),
+                float(np.mean((np.diff(states[:, 4]) / settings.dt) ** 2)))
+
+    for amplitude in amplitudes:
+        speed_shape = rng.uniform(-settings.speed_variation, settings.speed_variation)
+        skew = rng.uniform(-0.6, 0.6)
+        options = [row for side in (scene.preferred_side, -scene.preferred_side)
+                   if (row := candidate(side * amplitude, speed_shape, skew)) is not None]
+        for row in sorted(options, key=efficiency):
+            retain(row)
+        if len(accepted) == quota:
+            break
     return accepted, rejected

@@ -36,7 +36,7 @@ def test_frozen_model_generations_replay_without_changes_to_checkpoint(tmp_path)
     settings = tmp_path / "safety.toml"
     settings.write_text("\n".join(("reference_pairs = 1", "paired_test_pairs = 1", "calibration_scenes = 2",
                                   "generalization_scenes = 2", "seeds_per_scene = 2", "pair_attempts_per_target = 1",
-                                  "candidate_budget = 3", "coarse_directions = 1", "refinement_rounds = 0",
+                                  "candidate_budget = 3", "max_total_candidates = 14", "coarse_directions = 1", "refinement_rounds = 0",
                                   "steps = 2", "threads = 1")), encoding="utf-8")
     output = tmp_path / "safety"
     code = main(["--training-dataset", str(training), "--checkpoint", str(checkpoint), "--sha256", digest,

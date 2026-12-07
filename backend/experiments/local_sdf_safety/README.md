@@ -22,7 +22,8 @@ uv run pytest tests/unit/test_local_sdf_safety.py tests/integration/test_local_s
 ```
 
 Pass `--config` to use a different flat TOML and `--device cuda` if appropriate.
-A fresh output directory is required. Exit code 2 means the requested matched
+A fresh output directory is required. Pair slots search until accepted or the
+total candidate budget is exhausted. Exit code 2 means the requested matched
 pair yield was not achieved: the complete diagnostics and partial cohorts are
 published with `status=insufficient_pair_yield`, and normal readers reject them.
 Use `audit_dataset --allow-incomplete` to investigate; do not silently consume
@@ -33,9 +34,8 @@ calibration scenes and 80 generalization scenes. Each representative scene has
 one prespecified primary seed plus two diagnostic replicates. Pair slots rotate
 through passage/asymmetric/detour; representative slots rotate through all four
 nominal scenario families including obstacle-free roads. Pair generation has at
-most 12 base attempts per requested pair and 25 physical candidate attempts per
-base. A 30,000 total-candidate cap is checked against worst-case configuration
-before inference (default worst case 27,480). These are budgets, not predicted
+most 25 physical candidate attempts per base. The default total candidate budget
+is 300,000. These are budgets, not predicted
 pair yield or statistically sufficient calibration sizes. Keep class counts and
 unresolved primary labels visible. Do not select or replace representative draws
 based on safety, feasibility, compatibility, or scores. They describe the

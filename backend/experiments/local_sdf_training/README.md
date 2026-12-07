@@ -31,9 +31,24 @@ The default is 140 independent groups, 280 scenes and 560 accepted paths
 (400 train, 80 validation, 80 test). These are target counts, not a claim that this
 small dataset is sufficient for generalization. Failed candidates are rejected;
 if a group cannot fill its quota within the bounded budget, generation fails.
-Multiple references differ in lateral deviation and longitudinal speed profile.
-Both sides are attempted, but a scene can admit only one side; mirroring balances
-side counts globally without pretending that both alternatives were feasible.
+Every scene first tries zero additional lateral deviation, regardless of obstacle
+count or scenario name. An aligned goal gives a straight path; an off-axis goal
+uses the existing smooth endpoint transition to respect initial heading and
+steering. If any such path passes the continuous validator, only distinct direct
+references with different longitudinal speed profiles are retained. An incomplete
+quota rejects the scene rather than introducing a gratuitous detour.
+If no direct candidate passes, both signs are tried at increasing amplitudes
+from zero to the configured upper `lateral_deviation` bound; the lower value is a
+search breakpoint rather than a minimum required deviation. Within each tier,
+feasible candidates are ranked by sampled path length, then mean squared steering
+and steering-rate effort. The search stops at the existing reference quota; this
+is a bounded candidate preference, not global shortest-path optimization.
+The maximum attempt budget is max(references_per_scene, candidates_per_side) for
+direct paths plus twice candidates_per_side for detours. With zero configured
+speed variation, the identical direct path is validated only once. Mirroring still
+balances nonzero sides without requiring both sides in a scene. Metadata records direct,
+left and right target counts and the reference policy. A fresh dataset and model
+are required to evaluate this changed training distribution.
 
 Scene files are numeric uncompressed NPZ archives referenced by `scenes.jsonl`;
 `metadata.json` records configuration, checksums, seed, generator source hashes,
@@ -50,8 +65,11 @@ fixed grid nodes. The raster approximation is *not* the collision verifier.
 `coefficients` stores two normalized-time polynomial power series per path,
 ascending powers, so the continuous witness can be reconstructed. The trainer
 uses `(H+1,2)` XY nodes at physical time `i*dt`. `deviation_side` is audit metadata,
-not a guidance label or model input. Geometry IDs derive from intrinsic sampled
-road parameters, not global location; split identities are verified on load.
+not a guidance label or model input. In new datasets, 0 denotes zero extra lateral
+deviation; +1/-1 denote positive/negative detour amplitude. Older datasets retain
+their original side codes and are readable; use the patched reader for new data.
+Geometry IDs derive from intrinsic sampled road parameters, not global location;
+split identities are verified on load.
 Test scenes are reserved and are not used for normalization, fitting or selection.
 
 ## Feasibility and conditioning
@@ -66,8 +84,11 @@ numerical margin. This is conservative with respect to the configured kinematic
 bicycle/disc and static geometry, not a formal floating-point proof, tire-dynamics
 model or a guarantee that a subsequently sampled neural trajectory is feasible.
 The reference model retains the existing conditional flow-matching objective and
-endpoint-fixed representation, using all H-1 interior knots to preserve target
-nodes. An SDF MLP replaces the legacy circle-list pooling encoder; normalized ego
+endpoint-fixed representation. Set `[model].knots` from 1 to H-1; the checked-in
+configuration uses 12 (24 random residual coordinates). Reduced models use a
+not-a-knot residual basis to avoid forcing zero endpoint velocity; H-1 retains
+the legacy codec exactly. All models emit the original H+1 physical XY nodes.
+An SDF MLP replaces the legacy circle-list pooling encoder; normalized ego
 speed and relative goal remain inputs. Only `nominal` guidance is supplied.
 Legacy circle-specific focused/rollout losses are disabled. Checkpoint loading
 selects the SDF architecture using its serialized grid and verifies the inference
@@ -78,8 +99,10 @@ not integrate live MPC or change the existing CoDRe algorithms.
 ## Optional physics-aware flow-matching objective
 
 The training-only objective is `FM + dynamic_weight * warmup * dynamic_loss`.
-The checked-in `training.toml` opts in with `dynamic_weight = 0.000001` and a
-10-epoch warm-up. Set its weight to zero for an FM-only run.
+The checked-in `training.toml` is FM-only (`dynamic_weight = 0.0`). The previous
+nonlinear penalty worsened short-budget generations; leave it disabled until
+FM-only reduced-knot models are evaluated. Legacy constraint penalties remain
+available using `dynamic_objective = "constraints"`.
 The default `dynamic_weight = 0` preserves the previous FM calculation, random
 stream, optimizer path and history fields. No collision loss, output smoothing,
 projection, sampling changes or unsafe training targets are added.
@@ -109,11 +132,13 @@ Bernstein hulls and conservatively bounds steering rate by `L*abs(curvature_rate
 training uses the exact steering derivative. Therefore a zero sampled loss does
 not guarantee validator acceptance, especially near rest or between sample times.
 
-Optional `[training]` keys (all weights are finite and nonnegative):
+Optional legacy `[training]` keys (all weights are finite and nonnegative):
 
 ```toml
+dynamic_objective = "constraints"  # legacy experiment; not recommended by default
 dynamic_weight = 0.01               # lambda_dyn; experimental, requires tuning
-dynamic_warmup_epochs = 10          # min(1, epoch / warmup); 0 means full immediately
+dynamic_start_epoch = 0            # number of complete FM-only epochs
+dynamic_warmup_epochs = 10          # ramp after activation; 0 means full immediately
 dynamic_peak_weight = 1.0
 dynamic_speed_weight = 1.0
 dynamic_acceleration_weight = 1.0
@@ -126,16 +151,46 @@ dynamic_initial_steering_weight = 1.0
 grad_clip = 1.0                     # existing global gradient norm cap
 ```
 
+For `dynamic_objective = "derivative_matching"`, compare the velocity, Cartesian
+acceleration and jerk of the decoded one-step clean estimate to those of the
+original expert nodes, using the same physical spline derivative operators.
+Normalize by max speed, max acceleration and max acceleration/dt respectively
+(the last is a scale, not a hard jerk limit). Use mean squared vector errors,
+without curvature divisions or temporal maxima. Optional individual weights
+`dynamic_velocity_matching_weight`, `dynamic_acceleration_matching_weight` and
+`dynamic_jerk_matching_weight` default to 1.0. Start with FM-only; then try small
+positive weights, delayed activation (e.g. 20 FM-only epochs in a 100-epoch run),
+and a 10-epoch ramp. No coefficient is validated yet. Derivative matching is a
+training surrogate, not a physical feasibility certificate.
+
 Keep `grad_clip` only once in the TOML. Validation always uses the full requested
 lambda for comparable checkpoint selection across warm-up epochs. History logs
 `train_mse`/`validation_mse` as unweighted FM, `*_objective` as weighted total,
 `*_dynamic_loss`, each `*_dynamic_<term>`, and `dynamic_weight_effective`.
 Resume identity includes the dynamic source, settings, physical configuration
-and tolerances. Existing frozen checkpoints remain loadable; resuming an old
-training run across a source change still requires the existing strict identity.
+and tolerances. The exact predecessor SDF source hash is accepted only for
+unchanged full-knot inference; all other runtime fingerprints remain strict.
+Resuming a training run across a source/config change is not supported.
 
-For a matched comparison, copy `training.toml` into `fm.toml` and `physics.toml`,
-add the keys above only to `physics.toml`, and use fresh output directories.
+## Reconstruction audit and ablations
+
+Before retraining, compare original expert nodes with their projections on
+train and validation data. Inspect lost feasibility, clearance and position
+errors under the unchanged safety validator before selecting a knot count.
+The audit is read-only with respect to the dataset; it never uses test data.
+
+```sh
+uv run python -m backend.experiments.local_sdf_training.audit_representation --dataset runs/local_sdf_data --knots 8 12 31 --scenes-per-scenario 8 --output runs/representation_audit.json
+```
+
+For a knot-count ablation, train FM-only models with identical settings except
+`knots` (e.g. 31, 12, 8), then invoke `compare_objectives` with `--compare-knots`.
+Use a sufficient training budget and more validation geometry families than the
+10-epoch comparison. Keep the reserved test split untouched. New checkpoints
+require new model-specific probes, banks and calibration artifacts.
+
+For a matched loss comparison, copy `training.toml` into `fm.toml` and `physics.toml`,
+set a positive dynamic weight only in `physics.toml`, and use fresh output directories.
 Keep architecture, dataset, seed, epochs and optimizer settings identical.
 Set `patience >= epochs` in both files to enforce equal optimizer budgets.
 

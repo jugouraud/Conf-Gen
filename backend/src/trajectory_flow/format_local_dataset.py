@@ -69,7 +69,7 @@ def run_local_dataset_generation(config: LocalDatasetConfig, output: Path,
     used, records = set(), []
     reasons, rejected_scenes = Counter(), Counter()
     accepted_candidates, discarded_candidates = 0, 0
-    stats = {split: {s: {"groups": 0, "scenes": 0, "targets": 0, "left": 0, "right": 0,
+    stats = {split: {s: {"groups": 0, "scenes": 0, "targets": 0, "left": 0, "right": 0, "direct": 0,
                          "both_sides_scenes": 0, "obstacle_counts": Counter()}
                      for s in SCENARIOS} for split in SPLITS}
     clearance_values = {split: [] for split in SPLITS}
@@ -109,7 +109,8 @@ def run_local_dataset_generation(config: LocalDatasetConfig, output: Path,
                 cell["targets"] += len(variant_rows)
                 cell["left"] += sum(row["deviation_side"] == 1 for row in variant_rows)
                 cell["right"] += sum(row["deviation_side"] == -1 for row in variant_rows)
-                cell["both_sides_scenes"] += int(len({row["deviation_side"] for row in variant_rows}) == 2)
+                cell["direct"] += sum(row["deviation_side"] == 0 for row in variant_rows)
+                cell["both_sides_scenes"] += int({-1, 1} <= {row["deviation_side"] for row in variant_rows})
                 cell["obstacle_counts"][str(len(variant_scene.circles))] += 1
                 clearance_values[split].extend(row["clearance_lower_m"] for row in variant_rows)
             if progress is not None:
@@ -140,6 +141,7 @@ def run_local_dataset_generation(config: LocalDatasetConfig, output: Path,
                                                                 np.quantile(values, [0,.05,.5,.95,1]).tolist(), strict=True))
                                                 for split, values in clearance_values.items()},
                     "split_policy": "geometry family assigned before sampling; mirrored siblings stay together",
+                    "reference_policy": "zero detour first; speed diversity; increasing signed detours only if no direct candidate passes",
                     "target_semantics": "XY at fixed physical nodes; full bicycle state and continuous polynomial witness retained; no safety labels"}
         write_json(root / "metadata.json", metadata)
         if output.exists():

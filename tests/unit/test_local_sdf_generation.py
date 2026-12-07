@@ -8,7 +8,10 @@ from backend.src.trajectory_flow.generate_local_scenes import (
     EgoFrame, LocalScene, forbidden_distance, rasterize_sdf,
 )
 from backend.src.trajectory_flow.local_dataset_config import LocalDatasetConfig
-from backend.src.trajectory_flow.sample_local_references import build_reference_spline
+from backend.src.trajectory_flow.sample_local_references import (
+    build_reference_spline,
+    run_local_reference_sampling,
+)
 from backend.src.trajectory_flow.validate_local_reference import run_reference_validation
 
 
@@ -83,5 +86,56 @@ def test_small_dataset_is_reproducible_and_geometry_disjoint(tmp_path):
     assert all(len(splits) == 1 for splits in groups.values())
     for split in meta['scenario_balance'].values():
         for scenario in split.values():
-            assert scenario['left'] == scenario['right'] == 2
+            assert scenario['left'] == scenario['right']
+            assert scenario['left'] + scenario['right'] + scenario['direct'] == scenario['targets']
+        assert split['clear']['direct'] == split['clear']['targets']
     assert min(s['min'] for s in meta['clearance_lower_bound_m'].values()) >= cfg.dataset.clearance
+
+
+@pytest.mark.parametrize("scenario", ["clear", "passage", "asymmetric", "detour"])
+def test_unobstructed_direct_path_preferred_regardless_of_scenario(scenario):
+    config = LocalDatasetConfig()
+    scene = replace(_straight_scene([(4., 1.5, .25)]), scenario=scenario)
+    rows, _ = run_local_reference_sampling(scene, np.random.default_rng(7), config.dataset,
+                                           config.vehicle, grid=config.grid)
+    assert len(rows) == config.dataset.references_per_scene
+    for row in rows:
+        assert row["deviation_side"] == 0
+        np.testing.assert_allclose(row["states"][:, 1], 0., atol=1e-12)
+        assert row["clearance_lower_m"] >= config.dataset.clearance
+    assert np.max(np.abs(rows[0]["states"][:, 0] - rows[1]["states"][:, 0])) >= config.dataset.minimum_path_difference
+
+
+def test_blocked_direct_path_uses_feasible_detour():
+    config = LocalDatasetConfig()
+    scene = replace(_straight_scene([(4., 0., .35)]), scenario="passage")
+    rows, rejected = run_local_reference_sampling(scene, np.random.default_rng(7), config.dataset,
+                                                  config.vehicle, grid=config.grid)
+    assert rejected["clearance"] > 0
+    assert len(rows) == config.dataset.references_per_scene
+    for row in rows:
+        assert abs(row["deviation_side"]) == 1
+        assert row["clearance_lower_m"] >= config.dataset.clearance
+        assert abs(row["amplitude_m"]) < config.dataset.lateral_deviation[1]
+        np.testing.assert_allclose(row["states"][0], [0., 0., 0., 1., 0.], atol=1e-10)
+
+
+def test_direct_scene_does_not_detour_to_fill_diversity_quota():
+    config = LocalDatasetConfig()
+    settings = replace(config.dataset, speed_variation=0.)
+    rows, rejected = run_local_reference_sampling(_straight_scene(), np.random.default_rng(7),
+                                                  settings, config.vehicle, grid=config.grid)
+    assert len(rows) == 1 and rows[0]["deviation_side"] == 0
+    assert not rejected  # No pointless repeats of the same speed profile.
+
+
+def test_off_axis_direct_reference_preserves_initial_heading():
+    config = LocalDatasetConfig()
+    scene = replace(_straight_scene(), goal=np.array([8., .6]))
+    rows, _ = run_local_reference_sampling(scene, np.random.default_rng(7), config.dataset,
+                                           config.vehicle, grid=config.grid)
+    assert len(rows) == config.dataset.references_per_scene
+    for row in rows:
+        assert row["deviation_side"] == 0
+        np.testing.assert_allclose(row["states"][0], [0., 0., 0., 1., 0.], atol=1e-10)
+        np.testing.assert_allclose(row["states"][-1, :2], scene.goal, atol=1e-10)

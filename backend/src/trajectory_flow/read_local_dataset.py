@@ -95,7 +95,7 @@ def read_local_scene(root: Path, row: dict, config: LocalDatasetConfig) -> dict[
             or not np.allclose(states[:, -1, :2], result["goal"], atol=1e-7, rtol=0)
             or np.min(result["clearance"]) < config.dataset.clearance
             or np.max(np.abs(result["sdf"])) > config.grid.clip + 1e-6
-            or not np.isin(result["deviation_side"], [-1, 1]).all()):
+            or not np.isin(result["deviation_side"], [-1, 0, 1]).all()):
         raise ValueError("Scene does not satisfy nominal target contract")
     return result
 

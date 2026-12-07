@@ -2,6 +2,7 @@
 width = 256
 depth = 4
 context_width = 128
+knots = 12  # 24 random residual coordinates; H+1 output nodes unchanged
 
 [training]
 seed = 20261204
@@ -10,8 +11,10 @@ batch_size = 32
 learning_rate = 0.0005
 weight_decay = 0.0001
 grad_clip = 1.0
-# Experimental opt-in; short-budget comparisons did not show an improvement.
-dynamic_weight = 0.000001
+# Start with FM-only; derivative matching is a separate optional ablation.
+dynamic_weight = 0.0
+dynamic_objective = "derivative_matching"
+dynamic_start_epoch = 20
 dynamic_warmup_epochs = 10
 unconditional_probability = 0.15
 patience = 20

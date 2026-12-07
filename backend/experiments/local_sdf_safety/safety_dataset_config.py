@@ -15,7 +15,7 @@ class SafetySettings:
     seeds_per_scene: int = 3
     pair_attempts_per_target: int = 12
     candidate_budget: int = 25
-    max_total_candidates: int = 30000
+    max_total_candidates: int = 300000
     coarse_directions: int = 5
     refinement_rounds: int = 3
     position_range: float = 0.50
@@ -52,9 +52,8 @@ class SafetySettings:
                 raise ValueError(f"Invalid {name}")
         if self.solver not in {"euler", "heun"} or self.candidate_budget < 1 + 2*self.coarse_directions:
             raise ValueError("Candidate budget must cover base and coarse directions")
-        worst_case = ((self.reference_pairs + self.paired_test_pairs) * self.pair_attempts_per_target * self.candidate_budget
-                      + (self.calibration_scenes + self.generalization_scenes) * self.seeds_per_scene)
-        if worst_case > self.max_total_candidates:
-            raise ValueError(f"Worst-case candidate count {worst_case} exceeds max_total_candidates")
+        if ((self.calibration_scenes + self.generalization_scenes) * self.seeds_per_scene
+                + 2 * self.candidate_budget > self.max_total_candidates):
+            raise ValueError("Candidate budget cannot cover representative scenes and both paired splits")
         if max(self.position_range, self.radius_range) > 5:
             raise ValueError("Perturbations must be local (at most 5 m)")

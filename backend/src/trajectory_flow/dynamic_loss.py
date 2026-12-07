@@ -1,4 +1,4 @@
-"""Training-only bicycle penalties on the validator's not-a-knot XY spline.
+"""Training-only derivative matching and bicycle penalties on physical XY nodes.
 
 Dense derivative samples are a differentiable surrogate, not the validator's
 conservative Bernstein certificate. No collision geometry enters this module.
@@ -12,6 +12,8 @@ from backend.src.trajectory_flow.local_dataset_config import LocalDatasetConfig
 
 PENALTY_NAMES = ("speed", "acceleration", "steering", "steering_rate",
                  "total_acceleration", "forward_speed", "initial_velocity", "initial_steering")
+
+DERIVATIVE_NAMES = ("velocity_matching", "acceleration_matching", "jerk_matching")
 
 
 def violation(value: torch.Tensor, bound: float) -> torch.Tensor:
@@ -74,14 +76,35 @@ class DynamicLoss:
         )
         return tuple((value.mean(1) + peak_weight * value.amax(1)).mean() for value in values)
 
+    def matching_penalties(self, path: torch.Tensor, reference: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        """Mean squared vector derivative errors, without curvature divisions.
+
+        Physical scales are speed, acceleration and acceleration/dt; the last
+        is a reference scale, not a hard vehicle jerk limit.
+        """
+        vehicle = self.config.vehicle
+        speed = min(vehicle.max_speed, vehicle.state_upper[3])
+        acc = min(vehicle.max_acceleration, -vehicle.input_lower[0], vehicle.input_upper[0])
+        scales = (speed, acc, acc / self.config.dataset.dt)
+        error = path.double() - reference.double()
+        return tuple(((operator @ error / scale).square().sum(-1)).mean()
+                     for operator, scale in zip(self.operators, scales, strict=True))
+
     def __call__(self, model, clean, target, geometry, rows, settings):
         # Reuse the existing affine decoder and fit-only normalization exactly.
         # Endpoints are fixed by the flow; target + decoded coefficient delta
         # includes its baseline and mean without calling the detached decoder.
         delta = (clean[:, 4:] - target[:, 4:]).reshape(-1, model.codec.knots, 2) * model.target_scale
         path = geometry.decoded_targets + torch.einsum("hk,bkc->bhc", geometry.basis, delta)
-        initial = path.new_tensor([row.context.features[0] for row in rows])
-        penalties = self.penalties(path, initial, settings.dynamic_peak_weight)
+        if settings.dynamic_objective == "derivative_matching":
+            # Compare with original expert nodes, not their potentially lossy
+            # projection into the reduced basis. No curvature division or max.
+            reference = torch.as_tensor(np.stack([row.target for row in rows]),
+                                        device=path.device, dtype=torch.float64)
+            penalties = self.matching_penalties(path, reference)
+        else:
+            initial = path.new_tensor([row.context.features[0] for row in rows])
+            penalties = self.penalties(path, initial, settings.dynamic_peak_weight)
         total = sum(getattr(settings, "dynamic_" + name + "_weight") * value
-                    for name, value in zip(PENALTY_NAMES, penalties, strict=True))
+                    for name, value in zip(settings.dynamic_penalty_names, penalties, strict=True))
         return total, penalties

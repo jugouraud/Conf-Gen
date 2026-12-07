@@ -15,7 +15,7 @@ from torch import nn
 
 from backend.src.common.storage import calculate_file_sha256, write_json
 from backend.src.trajectory_flow.data import FlowExample, PreparedTraining
-from backend.src.trajectory_flow.dynamic_loss import PENALTY_NAMES, DynamicLoss
+from backend.src.trajectory_flow.dynamic_loss import DERIVATIVE_NAMES, PENALTY_NAMES, DynamicLoss
 from backend.src.trajectory_flow.focused_loss import (
     LossGeometry,
     focused_losses,
@@ -70,6 +70,15 @@ class TrainingSettings:
     dynamic_forward_speed_weight: float = 1.0
     dynamic_initial_velocity_weight: float = 1.0
     dynamic_initial_steering_weight: float = 1.0
+    dynamic_objective: str = "constraints"
+    dynamic_start_epoch: int = 0  # Complete FM-only epochs before activation.
+    dynamic_velocity_matching_weight: float = 1.0
+    dynamic_acceleration_matching_weight: float = 1.0
+    dynamic_jerk_matching_weight: float = 1.0
+
+    @property
+    def dynamic_penalty_names(self) -> tuple[str, ...]:
+        return DERIVATIVE_NAMES if self.dynamic_objective == "derivative_matching" else PENALTY_NAMES
 
     def __post_init__(self) -> None:
         if any(type(value) is not int or not low <= value <= high for value, low, high in (
@@ -77,6 +86,7 @@ class TrainingSettings:
             (self.batch_size, 1, 4096), (self.patience, 1, 100000),
             (self.threads, 1, 32),
             (self.dynamic_warmup_epochs, 0, 100000),
+            (self.dynamic_start_epoch, 0, 100000),
             (self.rollout_steps, 1, 32),
             (self.rollout_batch_size, 1, 256),
         )):
@@ -96,8 +106,12 @@ class TrainingSettings:
             (self.rollout_clearance_weight, 0.0, 1000.0),
         )):
             raise ValueError("Invalid learning rate/dropout/gradient settings")
+        if self.dynamic_objective not in ("constraints", "derivative_matching"):
+            raise ValueError("Unknown dynamic objective")
+        if self.dynamic_weight and self.dynamic_start_epoch >= self.epochs:
+            raise ValueError("Dynamic objective must activate within the training budget")
         for name in ("dynamic_weight", "dynamic_peak_weight", *(
-            "dynamic_" + name + "_weight" for name in PENALTY_NAMES
+            "dynamic_" + name + "_weight" for name in (*PENALTY_NAMES, *DERIVATIVE_NAMES)
         )):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, (float, int)) or not np.isfinite(value) or not 0 <= value <= 1000:
@@ -167,7 +181,11 @@ def _batch_loss(
     if settings.dynamic_weight:
         if dynamics is None:
             raise ValueError("Dynamic loss requires the frozen local dataset configuration")
-        dynamic, penalties = dynamics(model, xt + (1 - t) * prediction, x1, geometry, rows, settings)
+        if dynamic_scale == 0:
+            dynamic = fm.new_zeros(())
+            penalties = tuple(fm.new_zeros(()) for _ in settings.dynamic_penalty_names)
+        else:
+            dynamic, penalties = dynamics(model, xt + (1 - t) * prediction, x1, geometry, rows, settings)
         pieces = (total + settings.dynamic_weight * dynamic_scale * dynamic, *pieces[1:], dynamic, *penalties)
     return pieces
 
@@ -186,7 +204,7 @@ def _epoch_loss(
     training = optimizer is not None
     model.train(training)
     order = torch.randperm(len(rows), generator=generator).tolist() if training else list(range(len(rows)))
-    weighted, count = np.zeros(6 + (1 + len(PENALTY_NAMES) if settings.dynamic_weight else 0), dtype=np.float64), 0
+    weighted, count = np.zeros(6 + (1 + len(settings.dynamic_penalty_names) if settings.dynamic_weight else 0), dtype=np.float64), 0
     for index in range(0, len(order), settings.batch_size):
         indices = order[index:index + settings.batch_size]
         batch = tuple(rows[j] for j in indices)
@@ -465,7 +483,8 @@ def run_flow_training(
         flush=True,
     )
     for epoch in (() if resume_early_stopped else range(start_epoch + 1, settings.epochs + 1)):
-        dynamic_scale = min(1.0, epoch / max(1, settings.dynamic_warmup_epochs))
+        dynamic_scale = min(1.0, max(0, epoch - settings.dynamic_start_epoch) /
+                            max(1, settings.dynamic_warmup_epochs))
         (train_total, train_mse, train_focus, train_clearance,
          train_rollout_focus, train_rollout_clearance, *train_dynamic) = _epoch_loss(
             model, prepared.fit, fit_latents, fit_geometry, settings, generator, optimizer, dynamics, dynamic_scale
@@ -496,7 +515,7 @@ def run_flow_training(
             history[-1]["dynamic_weight_effective"] = settings.dynamic_weight * dynamic_scale
             for split, values in (("train", train_dynamic), ("validation", validation_dynamic)):
                 history[-1].update({split + "_dynamic_" + name: value for name, value in
-                                    zip(("loss", *PENALTY_NAMES), values, strict=True)})
+                                    zip(("loss", *settings.dynamic_penalty_names), values, strict=True)})
         if validation_total < best_loss - 1e-8:
             best_loss, best_mse, best_epoch, stale = validation_total, validation_mse, epoch, 0
             best_state = {key: value.detach().cpu().clone() for key, value in model.state_dict().items()}
@@ -599,7 +618,7 @@ def run_flow_training(
         "epochs_run": len(history),
         "flow_coupling": "endpoints fixed; spline q0~N(0,I), t~U(0,1), qt=(1-t)*q0+t*q1, u=q1-q0; G=0",
         "geometric_objective": (
-            "nominal flow matching; optional training-only bicycle derivative penalties" if sdf else
+            "nominal flow matching; optional training-only derivative matching or bicycle penalties" if sdf else
             "conditioned one-step clean estimate; local path MSE and risk-window "
             "swept clearance; optional differentiable Heun rollout on a seeded "
             "conditioned subset with the same local losses"
@@ -666,9 +685,19 @@ def load_flow_checkpoint(directory: Path, *, expected_sha256: str, device: str =
         expected_sources |= {"local_sdf_model.py", "generate_local_scenes.py",
                              "read_local_dataset.py", "local_dataset_config.py", "format_local_dataset.py"}
     allowed_sources = (expected_sources, expected_sources | {"dynamic_loss.py"}) if sdf else (old_sources, expected_sources)
+    # Accept only the exact audited predecessor/current file pair (LF/CRLF)
+    # for legacy full-knot SDF inference. All other runtime checks stay strict.
+    legacy_sdf = (sdf and metadata["architecture"]["knots"] == metadata["architecture"]["horizon"] - 1
+                  and fingerprints.get("local_sdf_model.py") in {
+                      "fc28fef7f615d5b296bcf7352611ef0796597ccb9a66ca6d3dd95007f0e6f0ab",
+                      "7aa74e9ea52b930f086ebd1cc49f1069693a30914463cc8fa988d6be36bfcde7",
+                  } and calculate_file_sha256(source_dir / "local_sdf_model.py") in {
+                      "e9256173ba559d641f525194f2d97890ffe1fe7f93ac57e60abecb0276d85a55",
+                      "fddd27701b9661d75b86d65c0662a6ab556394269ebb4e7f6263e6b6c822def0",
+                  })
     if set(fingerprints) not in allowed_sources or any(
         calculate_file_sha256(source_dir / name) != fingerprints[name]
-        for name in runtime_sources
+        for name in runtime_sources if not (legacy_sdf and name == "local_sdf_model.py")
     ):
         raise ValueError("Model implementation changed; recalibrate and retrain")
     revision = hashlib.sha256(json.dumps({

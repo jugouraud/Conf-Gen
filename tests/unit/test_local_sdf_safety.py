@@ -90,7 +90,8 @@ def test_incomplete_yield_is_explicit_and_unselected_cohorts_reproducible(tmp_pa
     cfg = LocalDatasetConfig()
     settings = SafetySettings(reference_pairs=1, paired_test_pairs=1, calibration_scenes=4,
                               generalization_scenes=4, seeds_per_scene=2, pair_attempts_per_target=1,
-                              candidate_budget=3, coarse_directions=1, refinement_rounds=0)
+                              candidate_budget=3, coarse_directions=1, refinement_rounds=0,
+                              max_total_candidates=22)
     def failed_sampler(scene_id, s, sdf, seed):
         raise FloatingPointError("simulated numerical failure")
     outputs = [tmp_path / name for name in ("one", "two")]
@@ -141,5 +142,5 @@ def test_accepted_pairs_roundtrip_with_cross_clearance_audit(tmp_path, monkeypat
 
 
 def test_total_budget_rejected_before_sampling():
-    with pytest.raises(ValueError, match="Worst-case candidate count"):
+    with pytest.raises(ValueError, match="Candidate budget"):
         SafetySettings(max_total_candidates=100)

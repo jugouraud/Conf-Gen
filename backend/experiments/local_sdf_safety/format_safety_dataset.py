@@ -74,6 +74,10 @@ def run_safety_dataset_generation(config: LocalDatasetConfig, settings: SafetySe
     sizes = dict(zip(SPLITS, (settings.reference_pairs, settings.calibration_scenes,
                              settings.paired_test_pairs, settings.generalization_scenes), strict=True))
     stats, files, missing = {}, {}, {}
+    remaining_candidates = settings.max_total_candidates - (
+        settings.calibration_scenes + settings.generalization_scenes) * settings.seeds_per_scene
+    if remaining_candidates < 2 * settings.candidate_budget:
+        raise ValueError("Candidate budget cannot cover one attempt in each paired split")
     try:
         for split_index, split in enumerate(SPLITS):
             paired = split in {"reference", "paired_test"}
@@ -92,8 +96,11 @@ def run_safety_dataset_generation(config: LocalDatasetConfig, settings: SafetySe
             with file.open("w", encoding="utf-8", newline="\n") as stream:
                 for slot in range(sizes[split]):
                     scenario = scenarios[slot % len(scenarios)]
-                    limit = settings.pair_attempts_per_target if paired else 1
+                    limit = settings.max_total_candidates // settings.candidate_budget if paired else 1
                     for attempt in range(limit):
+                        reserved_for_test = settings.candidate_budget if split == "reference" else 0
+                        if paired and remaining_candidates < settings.candidate_budget + reserved_for_test:
+                            break
                         attempted[scenario] += 1
                         base_id = f"{split}-{slot:06d}-{attempt:04d}"
                         scene = run_local_scene_generation(scene_rng, scenario, config.dataset,
@@ -107,6 +114,7 @@ def run_safety_dataset_generation(config: LocalDatasetConfig, settings: SafetySe
                         seeds = seed_rng.choice(2**32, size=1 if paired else settings.seeds_per_scene,
                                                 replace=False).tolist()
                         if paired:
+                            remaining_candidates -= settings.candidate_budget
                             pair, search = run_pair_search(scene, base_id, int(seeds[0]), perturb_rng,
                                                           config, settings, sampler)
                             total_candidates += search["attempts"]

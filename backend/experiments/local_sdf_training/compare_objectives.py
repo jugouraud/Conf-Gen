@@ -154,6 +154,8 @@ def main():
     parser.add_argument("--scenes-per-scenario", type=int, default=2)
     parser.add_argument("--seeds", type=int, nargs="+", default=[101, 202, 303])
     parser.add_argument("--steps", type=int, default=32)
+    parser.add_argument("--compare-knots", action="store_true",
+                        help="Compare two FM-only models differing only in knot count")
     args = parser.parse_args()
     if args.scenes_per_scenario < 1 or len(set(args.seeds)) < 2 or len(set(args.seeds)) != len(args.seeds):
         parser.error("Use positive scene count and at least two distinct seeds")
@@ -166,7 +168,14 @@ def main():
             [r for r in manifest if r["split"] == "validation" and r["scenario"] == scenario][:args.scenes_per_scenario]]
     checkpoints = [json.loads((directory / "metadata.json").read_text()) for directory in (args.baseline, args.combined)]
     baseline, combined = checkpoints
-    for key in ("architecture", "dataset_id", "expert_manifest_sha256", "fit_groups", "validation_groups", "epochs_run"):
+    if args.compare_knots:
+        a, b = baseline["architecture"], combined["architecture"]
+        if (a["knots"] == b["knots"] or
+                {k: v for k, v in a.items() if k != "knots"} != {k: v for k, v in b.items() if k != "knots"}):
+            raise ValueError("Knot ablation requires different knots and identical other architecture fields")
+    elif baseline["architecture"] != combined["architecture"]:
+        raise ValueError("Unmatched models: architecture")
+    for key in ("dataset_id", "expert_manifest_sha256", "fit_groups", "validation_groups", "epochs_run"):
         if baseline[key] != combined[key]:
             raise ValueError(f"Unmatched models: {key}")
     if (baseline["dataset_id"] != metadata["manifest_sha256"]
@@ -174,12 +183,19 @@ def main():
         raise ValueError("Evaluation dataset differs from training dataset")
     def strip(settings):
         return {k: v for k, v in settings.items() if not k.startswith("dynamic_")}
-    if strip(baseline["settings"]) != strip(combined["settings"]) or baseline["settings"].get("dynamic_weight", 0) != 0 or combined["settings"].get("dynamic_weight", 0) <= 0:
-        raise ValueError("Expected matched FM-only and combined training settings")
+    baseline_weight = baseline["settings"].get("dynamic_weight", 0)
+    combined_weight = combined["settings"].get("dynamic_weight", 0)
+    if (strip(baseline["settings"]) != strip(combined["settings"]) or baseline_weight != 0
+            or (combined_weight != 0 if args.compare_knots else combined_weight <= 0)):
+        raise ValueError("Expected matched training settings for the selected ablation")
     safety = SafetySettings(steps=args.steps)
     result = {"split": "validation", "seeds": args.seeds, "scene_ids": [r["scene_id"] for r in rows],
               "checkpoint_digests": [m["weights_sha256"] for m in checkpoints],
-              "steps": args.steps, "solver": safety.solver}
+              "steps": args.steps, "solver": safety.solver,
+              "comparison": "knots" if args.compare_knots else "objective",
+              "architectures": [m["architecture"] for m in checkpoints],
+              "dynamic_settings": [{k: v for k, v in m["settings"].items() if k.startswith("dynamic_")}
+                                   for m in checkpoints]}
     for name, directory, meta in zip(("baseline", "combined"), (args.baseline, args.combined), checkpoints, strict=True):
         model = load_flow_checkpoint(directory, expected_sha256=meta["weights_sha256"])
         result[name] = evaluate(model, args.dataset, config, rows, args.seeds, safety)

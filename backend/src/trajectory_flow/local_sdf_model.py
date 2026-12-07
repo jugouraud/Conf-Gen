@@ -5,11 +5,13 @@ from typing import Mapping, Sequence
 
 import numpy as np
 import torch
+from scipy.interpolate import CubicSpline
 from torch import nn
 
 from backend.src.control.contracts import Context
 from backend.src.trajectory_flow.generate_local_scenes import Grid
 from backend.src.trajectory_flow.model import FlowArchitecture, TrajectoryFlowModel, ego_features
+from backend.src.trajectory_flow.representation import SplineRepresentation
 
 NOMINAL_GUIDANCE = {"nominal": {"side": 0, "speed_scale": 1.0, "obstacle_index": 0}}
 
@@ -50,19 +52,40 @@ class SDFArchitecture(FlowArchitecture):
 
     def __post_init__(self) -> None:
         super().__post_init__()
-        if self.track is not None or self.knots != self.horizon - 1:
-            raise ValueError("SDF model uses no fixed track and one residual per interior waypoint")
+        if self.track is not None or self.knots >= self.horizon:
+            raise ValueError("SDF model requires no fixed track and 1 to H-1 interior knots")
         if isinstance(self.grid, dict):
             object.__setattr__(self, "grid", Grid(**self.grid))
         if not isinstance(self.grid, Grid):
             raise ValueError("Invalid SDF architecture grid")
 
 
+class LocalSDFRepresentation(SplineRepresentation):
+    """Reduced residual basis without artificial zero endpoint velocities.
+
+    Keep the original codec at full resolution for existing checkpoints.
+    Reduced paths still have fixed endpoint positions and H+1 physical nodes.
+    """
+
+    def __init__(self, horizon: int, knots: int) -> None:
+        super().__init__(horizon, knots, None)
+        if knots < horizon - 1:
+            phase = np.linspace(0., 1., horizon + 1)
+            nodes = np.linspace(0., 1., knots + 2)
+            # The legacy clamped basis forces zero endpoint derivatives. With
+            # fewer knots this can violate the positive initial vehicle speed.
+            self.basis = CubicSpline(nodes, np.eye(knots + 2), axis=0)(phase)[:, 1:-1]
+            self.basis[[0, -1]] = 0.
+            self.projector = np.linalg.pinv(self.basis[1:-1])
+            self.basis.setflags(write=False)
+            self.projector.setflags(write=False)
+
+
 class SDFTrajectoryFlowModel(TrajectoryFlowModel):
     """Same flow/sampler ABI, full-resolution SDF encoder instead of obstacle pooling.
 
-    Inherited normalization/codec exactly reconstruct the physical target nodes
-    (all interior knots retained). The old model source and weights are unchanged.
+    Full-resolution normalization/decoding is unchanged. Reduced models learn
+    a least-squares projection of the target nodes in the local spline basis.
     """
 
     def __init__(self, architecture: SDFArchitecture, guidance: Mapping[str, Mapping[str, object]],
@@ -70,6 +93,8 @@ class SDFTrajectoryFlowModel(TrajectoryFlowModel):
         if dict(guidance) != NOMINAL_GUIDANCE:
             raise ValueError("Local nominal training must not use side/safety guidance labels")
         super().__init__(architecture, guidance, revision=revision)
+        if architecture.knots < architecture.horizon - 1:
+            self.codec = LocalSDFRepresentation(architecture.horizon, architecture.knots)
         del self.obstacle_net
         grid, width = architecture.grid, architecture.context_width
         self.sdf_net = nn.Sequential(nn.Linear(grid.rows * grid.cols, width), nn.SiLU(), nn.Linear(width, width))

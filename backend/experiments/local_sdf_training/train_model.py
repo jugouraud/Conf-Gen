@@ -26,11 +26,12 @@ def main() -> None:
     parser.add_argument("--resume-from", type=Path)
     args = parser.parse_args()
     cfg = read_toml_config(args.config)
-    if set(cfg) != {"model", "training"} or set(cfg["model"]) - {"width", "depth", "context_width"}:
+    if set(cfg) != {"model", "training"} or set(cfg["model"]) - {"width", "depth", "context_width", "knots"}:
         raise ValueError("Expected model capacity and training settings")
     _, data = read_local_metadata(args.dataset)
+    model_options = {"knots": data.dataset.horizon - 1} | cfg["model"]
     architecture = SDFArchitecture(horizon=data.dataset.horizon, dt=data.dataset.dt,
-                                   knots=data.dataset.horizon - 1, grid=data.grid, **cfg["model"])
+                                   grid=data.grid, **model_options)
     settings = TrainingSettings(**cfg["training"])
     if any((settings.focus_weight, settings.clearance_weight,
             settings.rollout_focus_weight, settings.rollout_clearance_weight)):
