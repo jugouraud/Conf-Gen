@@ -7,10 +7,13 @@ import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.patches import Circle
 
-from backend.src.trajectory_flow.generate_local_scenes import SCENARIOS
 from backend.src.trajectory_flow.local_dataset_config import SPLITS
 from backend.src.trajectory_flow.local_sdf_model import make_local_context
-from backend.src.trajectory_flow.read_local_dataset import read_local_metadata, read_local_scene, read_scene_manifest
+from backend.src.trajectory_flow.read_local_dataset import (
+    read_local_metadata,
+    read_local_scene,
+    read_scene_manifest,
+)
 from backend.src.trajectory_flow.sample import run_flow_sampling
 from backend.src.trajectory_flow.train import load_flow_checkpoint
 
@@ -33,8 +36,9 @@ def main() -> None:
     model = (load_flow_checkpoint(args.checkpoint, expected_sha256=args.sha256, device="cpu")
              if args.checkpoint is not None else None)
     grid = config.grid
-    fig, axes = plt.subplots(2, 2, figsize=(12, 8), constrained_layout=True)
-    for ax, scenario in zip(axes.flat, SCENARIOS, strict=True):
+    nrows = len(config.dataset.scenarios) // 2
+    fig, axes = plt.subplots(nrows, 2, figsize=(12, 4 * nrows), constrained_layout=True)
+    for ax, scenario in zip(axes.flat, config.dataset.scenarios, strict=True):
         row = next(r for r in rows if r["split"] == args.split and r["scenario"] == scenario)
         scene = read_local_scene(args.dataset, row, config)
         image = ax.contourf(grid.points()[..., 0], grid.points()[..., 1], scene["sdf"],

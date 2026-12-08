@@ -8,7 +8,10 @@ from hashlib import sha256
 import numpy as np
 
 from backend.experiments.local_sdf_safety.safety_dataset_config import SafetySettings
-from backend.experiments.local_sdf_safety.validate_generated_path import PathDiagnostics, run_generated_path_validation
+from backend.experiments.local_sdf_safety.validate_generated_path import (
+    PathDiagnostics,
+    run_generated_path_validation,
+)
 from backend.src.trajectory_flow.generate_local_scenes import LocalScene, rasterize_sdf
 from backend.src.trajectory_flow.local_dataset_config import LocalDatasetConfig
 
@@ -62,8 +65,18 @@ def scene_distance(a: LocalScene, b: LocalScene) -> float:
     return float(np.linalg.norm(a.circles - b.circles))
 
 
-def choose_compatible_pair(generations: list[Generation], settings: SafetySettings):
-    """Return best sampled compatible pair; prefer full cross margin, then distance."""
+def pair_path_metrics(safe_path: np.ndarray, unsafe_path: np.ndarray) -> tuple[float, float]:
+    """Max same-time XY separation and safe perpendicular deviation from its chord, in metres."""
+    safe_path, unsafe_path = np.asarray(safe_path), np.asarray(unsafe_path)
+    separation = float(np.linalg.norm(safe_path - unsafe_path, axis=1).max())
+    chord = safe_path[-1] - safe_path[0]
+    normal = np.array([-chord[1], chord[0]]) / np.linalg.norm(chord)
+    detour = float(np.abs((safe_path - safe_path[0]) @ normal).max())
+    return separation, detour
+
+
+def choose_compatible_pair(generations: list[Generation], settings: SafetySettings, *, strong: bool = False):
+    """Prefer full cross margin, then scene proximity or physical clearance contrast."""
     safe = [g for g in generations if g.report.get("dynamic_feasible") and
             g.report["clearance_lower_m"] >= settings.safe_margin]
     unsafe = [g for g in generations if g.report.get("dynamic_feasible") and
@@ -75,18 +88,30 @@ def choose_compatible_pair(generations: list[Generation], settings: SafetySettin
             if distance <= 0 or np.array_equal(s.sdf, u.sdf):
                 rejected["identical_condition"] += 1
                 continue
+            separation, detour = pair_path_metrics(s.path, u.path)
+            if separation < settings.minimum_trajectory_separation_m:
+                rejected["insufficient_trajectory_separation"] += 1
+                continue
+            if detour < settings.minimum_safe_detour_m:
+                rejected["insufficient_safe_detour"] += 1
+                continue
             cross_lower, cross_upper = s.diagnostics.clearance(u.scene)
             improvement = cross_lower - u.report["clearance_upper_m"]
             # The original model-generated safe path is the feasibility witness
             # under the unsafe scene. No external planner or repaired output.
-            if cross_lower <= 0 or improvement < settings.compatibility_improvement:
+            if (cross_lower <= 0 or cross_lower < settings.minimum_cross_clearance_m
+                    or improvement < settings.compatibility_improvement):
                 rejected["no_cross_scene_feasibility_witness"] += 1
                 continue
             preferred = cross_lower >= settings.safe_margin
-            key = (not preferred, distance, -cross_lower, s.scene_id, u.scene_id)
+            order = (-improvement, distance) if strong else (distance, -cross_lower)
+            if settings.minimum_trajectory_separation_m > 0:
+                order = (-separation, distance, -cross_lower)
+            key = (not preferred, *order, s.scene_id, u.scene_id)
             if best is None or key < best[0]:
                 best = (key, s, u, {"scene_distance_m": distance,
                     "cross_clearance_lower_m": cross_lower, "cross_clearance_upper_m": cross_upper,
+                    "trajectory_separation_m": separation, "safe_detour_m": detour,
                     "improvement_lower_m": improvement, "cross_margin_met": bool(preferred)})
     if best is None:
         if not safe:
@@ -97,8 +122,38 @@ def choose_compatible_pair(generations: list[Generation], settings: SafetySettin
     return best[1:], rejected
 
 
+def reference_validation_counts(safe: list[Generation], unsafe: list[Generation],
+                                settings: SafetySettings) -> dict[str, int]:
+    """Count own-scene and common unsafe-scene contrast; all seeds are denominators."""
+    counts = {"safe_success": 0, "unsafe_success": 0, "paired_success": 0}
+    for s, u in zip(safe, unsafe, strict=True):
+        s_ok = (s.diagnostics is not None and s.report["dynamic_feasible"]
+                and s.report["clearance_lower_m"] >= settings.safe_margin)
+        u_ok = (u.diagnostics is not None and u.report["dynamic_feasible"]
+                and u.report["clearance_upper_m"] <= -settings.unsafe_margin)
+        cross_lower = s.diagnostics.clearance(u.scene)[0] if s_ok else -np.inf
+        s_ok = s_ok and cross_lower >= settings.safe_margin
+        counts["safe_success"] += int(s_ok)
+        counts["unsafe_success"] += int(u_ok)
+        counts["paired_success"] += int(s_ok and u_ok and
+            cross_lower - u.report["clearance_upper_m"] >= settings.compatibility_improvement)
+    return counts
+
+
+def confirm_reference_pair(pair, base_id: str, rng: np.random.Generator,
+                               config: LocalDatasetConfig, settings: SafetySettings, sampler: Sampler):
+    """Validate one screened pair on fresh shared seeds; never select on signatures."""
+    s, u, _ = pair
+    n = settings.reference_validation_seeds
+    seeds = rng.choice(2**32, size=n + 1, replace=False).tolist()
+    seeds = [int(seed) for seed in seeds if seed != s.seed][:n]
+    safe, unsafe = ([generate_model_reference(g.scene, base_id, seed, config, settings, sampler,
+                                               sdf=g.sdf) for seed in seeds] for g in (s, u))
+    return safe, unsafe, reference_validation_counts(safe, unsafe, settings)
+
+
 def run_pair_search(base: LocalScene, base_id: str, seed: int, rng: np.random.Generator,
-                    config: LocalDatasetConfig, settings: SafetySettings, sampler: Sampler):
+                    config: LocalDatasetConfig, settings: SafetySettings, sampler: Sampler, *, strong: bool = False):
     """One fixed-seed search; coarse signed axes then refine closest observed transitions."""
     generated, rejected, seen = [], Counter(), set()
     attempts = 0
@@ -149,7 +204,7 @@ def run_pair_search(base: LocalScene, base_id: str, seed: int, rng: np.random.Ge
                 break
         if not progress or attempts >= settings.candidate_budget:
             break
-    pair, pair_rejections = choose_compatible_pair(generated, settings)
+    pair, pair_rejections = choose_compatible_pair(generated, settings, strong=strong)
     return pair, {"attempts": attempts, "generations": len(generated),
                   "reasons": dict(rejected), "pair_rejections": dict(pair_rejections),
                   "candidate_labels": dict(Counter(g.report["label"] for g in generated))}

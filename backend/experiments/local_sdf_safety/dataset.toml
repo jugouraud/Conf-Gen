@@ -1,12 +1,13 @@
-seed = 20261205
-reference_pairs = 60
+# Full V4 reference-bank generation (also available as dataset_v4.toml).
+seed = 20261207
+reference_pairs = 500
 paired_test_pairs = 30
-calibration_scenes = 80
-generalization_scenes = 80
+calibration_scenes = 400
+generalization_scenes = 400
 seeds_per_scene = 3
-pair_attempts_per_target = 12
+pair_attempts_per_target = 100
 candidate_budget = 25
-max_total_candidates = 300000
+max_total_candidates = 3000000
 coarse_directions = 5
 refinement_rounds = 3
 position_range = 0.50
@@ -22,3 +23,6 @@ clearance_substeps = 8
 solver = "heun"
 steps = 32
 threads = 2
+reference_validation_seeds = 16
+reference_min_success_rate = 0.9
+reference_pair_order = "mixed"

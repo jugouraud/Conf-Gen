@@ -1,16 +1,29 @@
 """Physical labelling and split/pair contracts; sampler doubles only at inference boundary."""
 
-from dataclasses import replace
 import hashlib
+import json
+from dataclasses import replace
 
 import numpy as np
 import pytest
 
-from backend.experiments.local_sdf_safety.format_safety_dataset import run_safety_dataset_generation, seed_diagnostics
-from backend.experiments.local_sdf_safety.read_safety_dataset import iter_cohort, run_dataset_audit
+from backend.experiments.local_sdf_safety.format_safety_dataset import (
+    run_safety_dataset_generation,
+    seed_diagnostics,
+)
+from backend.experiments.local_sdf_safety.read_safety_dataset import (
+    iter_cohort,
+    run_dataset_audit,
+)
 from backend.experiments.local_sdf_safety.safety_dataset_config import SafetySettings
-from backend.experiments.local_sdf_safety.sample_safety_pairs import choose_compatible_pair, generate_model_reference, run_pair_search
-from backend.experiments.local_sdf_safety.validate_generated_path import run_generated_path_validation
+from backend.experiments.local_sdf_safety.sample_safety_pairs import (
+    choose_compatible_pair,
+    generate_model_reference,
+    run_pair_search,
+)
+from backend.experiments.local_sdf_safety.validate_generated_path import (
+    run_generated_path_validation,
+)
 from backend.src.trajectory_flow.generate_local_scenes import EgoFrame, LocalScene
 from backend.src.trajectory_flow.local_dataset_config import LocalDatasetConfig
 from backend.src.trajectory_flow.sample_local_references import build_reference_spline
@@ -118,7 +131,8 @@ def test_incomplete_yield_is_explicit_and_unselected_cohorts_reproducible(tmp_pa
         run_dataset_audit(outputs[0], {"training-id"}, allow_incomplete=True)
 
 
-def test_accepted_pairs_roundtrip_with_cross_clearance_audit(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("validation_seeds", "pair_order"), [(0, "nearest"), (4, "nearest"), (4, "mixed")])
+def test_accepted_pairs_roundtrip_with_cross_clearance_audit(tmp_path, monkeypatch, validation_seeds, pair_order):
     # Fixed scene fixture at the generator boundary; the real search, physical
     # validation, writer, and reader remain under test.
     def fixed_scene(rng, scenario, settings, side):
@@ -128,7 +142,8 @@ def test_accepted_pairs_roundtrip_with_cross_clearance_audit(tmp_path, monkeypat
     cfg = LocalDatasetConfig()
     settings = SafetySettings(reference_pairs=1, paired_test_pairs=1, calibration_scenes=1,
                               generalization_scenes=1, seeds_per_scene=2, pair_attempts_per_target=1,
-                              candidate_budget=9, coarse_directions=3, refinement_rounds=0)
+                              candidate_budget=9, coarse_directions=3, refinement_rounds=0,
+                              reference_validation_seeds=validation_seeds, reference_pair_order=pair_order)
     def sampler(scene_id, s, sdf, seed):
         return path_for(s, 1.4 if s.circles[0, 0] < 4. else 0.)
     output = tmp_path / "complete"
@@ -139,8 +154,76 @@ def test_accepted_pairs_roundtrip_with_cross_clearance_audit(tmp_path, monkeypat
         row = next(iter_cohort(output, split))
         assert row["safe"]["generation"]["seed"] == row["unsafe"]["generation"]["seed"]
         assert row["compatibility"]["cross_margin_met"]
+        if split == "reference" and validation_seeds:
+            assert row["search"]["pair_order"] == ("strong" if pair_order == "mixed" else "nearest")
+            evidence = row["reference_validation"]
+            assert evidence["counts"] == {"safe_success": 4, "unsafe_success": 4, "paired_success": 4}
+            safe_seeds = [g["seed"] for g in evidence["safe"]]
+            assert safe_seeds == [g["seed"] for g in evidence["unsafe"]]
+            assert len(set(safe_seeds)) == 4 and row["safe"]["generation"]["seed"] not in safe_seeds
+        else:
+            assert "reference_validation" not in row
+    if validation_seeds:
+        # Rehash a deliberately falsified aggregate: physical re-audit must still reject it.
+        path = output / "reference.jsonl"
+        row = next(iter_cohort(output, "reference"))
+        row["reference_validation"]["counts"]["paired_success"] = 0
+        path.write_text(json.dumps(row) + "\n", encoding="utf-8")
+        meta_path = output / "metadata.json"
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        meta["files"][path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
+        meta["dataset_id"] = hashlib.sha256(json.dumps(meta["files"], sort_keys=True).encode()).hexdigest()
+        meta_path.write_text(json.dumps(meta), encoding="utf-8")
+        with pytest.raises(ValueError, match="seed contrast"):
+            run_dataset_audit(output, set())
 
 
 def test_total_budget_rejected_before_sampling():
     with pytest.raises(ValueError, match="Candidate budget"):
         SafetySettings(max_total_candidates=100)
+
+
+def test_reference_rejects_single_seed_luck_without_replacing_representative_draws(tmp_path, monkeypatch):
+    def fixed_scene(rng, scenario, settings, side):
+        return replace(scene(), geometry_id=hashlib.sha256(rng.bytes(16)).hexdigest(),
+                       scenario=scenario, preferred_side=side)
+    monkeypatch.setattr("backend.experiments.local_sdf_safety.format_safety_dataset.run_local_scene_generation", fixed_scene)
+    settings = SafetySettings(reference_pairs=1, paired_test_pairs=1, calibration_scenes=1,
+                              generalization_scenes=1, seeds_per_scene=2, pair_attempts_per_target=1,
+                              candidate_budget=9, coarse_directions=3, refinement_rounds=0,
+                              max_total_candidates=100, reference_validation_seeds=4)
+    first_seeds = {}
+
+    def sampler(scene_id, s, sdf, seed):
+        base_id = scene_id.rsplit("-", 1)[0]
+        first_seed = first_seeds.setdefault(base_id, seed)
+        # The screen has a contrast, but every independent confirmation fails.
+        if base_id.startswith("reference-") and seed != first_seed:
+            raise FloatingPointError("simulated unavailable confirmation")
+        return path_for(s, 1.4 if s.circles[0, 0] < 4. else 0.)
+
+    output = tmp_path / "rejected"
+    report = run_safety_dataset_generation(LocalDatasetConfig(), settings, set(), {}, sampler, output)
+    assert report["missing"] == {"reference": 1}
+    stats = report["statistics"]["reference"]
+    assert stats["pair_rejections"]["reference_seed_contrast_failed"] == 1
+    assert stats["reference_confirmation"] == {"safe_success": 0, "unsafe_success": 0,
+                                               "paired_success": 0, "seed_pairs": 4, "screened_pairs": 1}
+    assert stats["candidate_generations"] <= settings.reference_attempt_budget
+    assert run_dataset_audit(output, set(), allow_incomplete=True) == {
+        "reference": 0, "calibration": 1, "paired_test": 1, "generalization_test": 1}
+    baseline = tmp_path / "baseline"
+    run_safety_dataset_generation(LocalDatasetConfig(), replace(settings, reference_validation_seeds=0),
+                                  set(), {}, sampler, baseline)
+    for split in ("calibration", "paired_test", "generalization_test"):
+        assert (output / f"{split}.jsonl").read_bytes() == (baseline / f"{split}.jsonl").read_bytes()
+
+
+@pytest.mark.parametrize("settings", [{"reference_validation_seeds": 1},
+                                      {"reference_validation_seeds": 65},
+                                      {"reference_min_success_rate": float("nan")},
+                                      {"reference_min_success_rate": .5},
+                                      {"reference_pair_order": "unknown"}])
+def test_invalid_reference_confirmation_settings(settings):
+    with pytest.raises(ValueError, match="[Rr]eference"):
+        SafetySettings(**settings)

@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from backend.src.expert.config import VehicleSettings
-from backend.src.trajectory_flow.generate_local_scenes import Grid
+from backend.src.trajectory_flow.generate_local_scenes import SCENARIOS, Grid
 
 SPLITS = ("train", "validation", "test")
 
@@ -38,8 +38,11 @@ class DatasetSettings:
     clearance: float = 0.12
     minimum_progress: float = 5.0
     minimum_path_difference: float = 0.15
+    experiment_mode: str = "efficient"
 
     def __post_init__(self) -> None:
+        if self.experiment_mode not in ("efficient", "wide_detour"):
+            raise ValueError("Unknown local scene/reference policy")
         for name, low, high in (
             ("seed", 0, 2**32-1), ("horizon", 4, 128),
             ("train_groups_per_scenario", 1, 50000),
@@ -73,6 +76,16 @@ class DatasetSettings:
             raise ValueError("Invalid heading or width variation")
         if not self.minimum_path_difference > 0 or self.minimum_progress > self.goal_distance[1]:
             raise ValueError("Invalid diversity/progress constraint")
+        if self.experiment_mode == "wide_detour" and (
+                self.curvature != (0., 0.) or self.width_variation != 0
+                or self.start_offset != 0 or self.heading_offset != 0 or self.goal_offset != 0
+                or self.extra_obstacles != 0 or self.detour_radius_scale != 1
+                or self.candidates_per_side < self.references_per_scene):
+            raise ValueError("Wide-detour mode requires straight aligned single-obstacle scenes and adequate candidates")
+
+    @property
+    def scenarios(self) -> tuple[str, ...]:
+        return ("clear", "detour") if self.experiment_mode == "wide_detour" else SCENARIOS
 
     def groups(self, split: str) -> int:
         if split not in SPLITS:

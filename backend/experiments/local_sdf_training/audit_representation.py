@@ -11,8 +11,11 @@ from backend.experiments.local_sdf_safety.validate_generated_path import (
     run_generated_path_validation,
 )
 from backend.src.common.storage import calculate_file_sha256, write_json
-from backend.src.trajectory_flow.generate_local_scenes import SCENARIOS, EgoFrame, LocalScene
-from backend.src.trajectory_flow.local_sdf_model import LocalSDFRepresentation, make_local_context
+from backend.src.trajectory_flow.generate_local_scenes import EgoFrame, LocalScene
+from backend.src.trajectory_flow.local_sdf_model import (
+    LocalSDFRepresentation,
+    make_local_context,
+)
 from backend.src.trajectory_flow.read_local_dataset import (
     read_local_metadata,
     read_local_scene,
@@ -32,7 +35,7 @@ def run_representation_audit(dataset: Path, knots: list[int], scenes_per_scenari
     safety = SafetySettings()
     records = []
     for split in ("train", "validation"):
-        for scenario in SCENARIOS:
+        for scenario in config.dataset.scenarios:
             rows = [r for r in manifest if r["split"] == split and r["scenario"] == scenario]
             for row in rows[:scenes_per_scenario]:
                 arrays = read_local_scene(dataset, row, config)

@@ -8,9 +8,11 @@ import numpy as np
 from backend.src.common.storage import calculate_file_sha256
 from backend.src.trajectory_flow.data import FlowExample, PreparedTraining
 from backend.src.trajectory_flow.format_local_dataset import SCHEMA
-from backend.src.trajectory_flow.generate_local_scenes import SCENARIOS
 from backend.src.trajectory_flow.local_dataset_config import SPLITS, LocalDatasetConfig
-from backend.src.trajectory_flow.local_sdf_model import NOMINAL_GUIDANCE, make_local_context
+from backend.src.trajectory_flow.local_sdf_model import (
+    NOMINAL_GUIDANCE,
+    make_local_context,
+)
 
 
 def read_local_metadata(root: Path) -> tuple[dict, LocalDatasetConfig]:
@@ -22,7 +24,7 @@ def read_local_metadata(root: Path) -> tuple[dict, LocalDatasetConfig]:
         raise ValueError("Unknown nominal dataset schema")
     config = LocalDatasetConfig.from_record(metadata["config"])
     manifest = root / "scenes.jsonl"
-    expected = 2 * len(SCENARIOS) * sum(config.dataset.groups(s) for s in SPLITS)
+    expected = 2 * len(config.dataset.scenarios) * sum(config.dataset.groups(s) for s in SPLITS)
     if metadata["scene_count"] != expected or manifest.stat().st_size > expected * 1024:
         raise ValueError("Unexpected scene manifest size/count")
     if calculate_file_sha256(manifest) != metadata["manifest_sha256"]:
@@ -40,7 +42,7 @@ def read_scene_manifest(root: Path, config: LocalDatasetConfig) -> list[dict]:
             row = json.loads(line)
             split, scenario = row["split"], row["scenario"]
             family, scene_id = row["geometry_id"], row["scene_id"]
-            if split not in SPLITS or scenario not in SCENARIOS or len(family) != 64:
+            if split not in SPLITS or scenario not in config.dataset.scenarios or len(family) != 64:
                 raise ValueError("Invalid scene identity")
             prefix = f"{split}-{scenario}-"
             suffix = scene_id.removeprefix(prefix)
@@ -56,7 +58,7 @@ def read_scene_manifest(root: Path, config: LocalDatasetConfig) -> list[dict]:
                 raise ValueError("Mirrored siblings disagree on geometry identity")
             ids.add(scene_id)
             rows.append(row)
-    if len(rows) != 2 * len(SCENARIOS) * sum(config.dataset.groups(s) for s in SPLITS):
+    if len(rows) != 2 * len(config.dataset.scenarios) * sum(config.dataset.groups(s) for s in SPLITS):
         raise ValueError("Incomplete scene manifest")
     return rows
 
@@ -97,6 +99,19 @@ def read_local_scene(root: Path, row: dict, config: LocalDatasetConfig) -> dict[
             or np.max(np.abs(result["sdf"])) > config.grid.clip + 1e-6
             or not np.isin(result["deviation_side"], [-1, 0, 1]).all()):
         raise ValueError("Scene does not satisfy nominal target contract")
+    if config.dataset.experiment_mode == "wide_detour":
+        # At u=0.5 the endpoint transition is half the goal y and the
+        # deviation basis equals one, independently of the physical node grid.
+        amplitude = result["coefficients"][:, 1] @ (0.5 ** np.arange(8)) - 0.5 * result["goal"][1]
+        low, high = config.dataset.lateral_deviation
+        if row["scenario"] == "clear":
+            valid = len(result["circles"]) == 0 and np.allclose(amplitude, 0., atol=1e-9, rtol=0)
+        else:
+            valid = (len(result["circles"]) == 1 and np.all(np.abs(amplitude) >= low - 1e-9)
+                     and np.all(np.abs(amplitude) <= high + 1e-9))
+        if not valid or not np.array_equal(np.sign(np.where(np.abs(amplitude) < 1e-9, 0., amplitude)),
+                                            result["deviation_side"]):
+            raise ValueError("Scene violates wide-detour reference policy")
     return result
 
 

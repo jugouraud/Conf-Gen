@@ -8,10 +8,21 @@ import numpy as np
 
 from backend.experiments.local_sdf_safety.format_safety_dataset import SCHEMA, SPLITS
 from backend.experiments.local_sdf_safety.safety_dataset_config import SafetySettings
-from backend.experiments.local_sdf_safety.sample_safety_pairs import scene_identity
-from backend.experiments.local_sdf_safety.validate_generated_path import run_generated_path_validation
+from backend.experiments.local_sdf_safety.sample_safety_pairs import (
+    Generation,
+    pair_path_metrics,
+    reference_validation_counts,
+    scene_identity,
+)
+from backend.experiments.local_sdf_safety.validate_generated_path import (
+    run_generated_path_validation,
+)
 from backend.src.common.storage import calculate_file_sha256
-from backend.src.trajectory_flow.generate_local_scenes import EgoFrame, LocalScene, rasterize_sdf
+from backend.src.trajectory_flow.generate_local_scenes import (
+    EgoFrame,
+    LocalScene,
+    rasterize_sdf,
+)
 from backend.src.trajectory_flow.local_dataset_config import LocalDatasetConfig
 
 MAX_ROW_BYTES = 8 * 1024 * 1024
@@ -97,6 +108,10 @@ def run_dataset_audit(root: Path, forbidden_geometries, *, allow_incomplete=Fals
                 raise ValueError("Safety geometry/base reused or not reserved")
             seen.add(family)
             seen_base.add(base)
+            validation = row.get("reference_validation")
+            confirm = split == "reference" and settings.reference_validation_seeds > 0
+            if confirm != (validation is not None):
+                raise ValueError("Reference confirmation evidence missing or unexpected")
             if split in {"reference", "paired_test"}:
                 s, u = row["safe"], row["unsafe"]
                 cs, cu = s["context"], u["context"]
@@ -119,6 +134,20 @@ def run_dataset_audit(root: Path, forbidden_geometries, *, allow_incomplete=Fals
                             or np.max(np.abs(circles[:, 2] - original[:, 2])) > settings.radius_range + 1e-10):
                         raise ValueError("Pair exceeds physical perturbation budget")
                 entries = [(cs, gs), (cu, gu)]
+                if confirm:
+                    n = settings.reference_validation_seeds
+                    if (not isinstance(validation, dict) or set(validation) != {"safe", "unsafe", "counts"}
+                            or any(not isinstance(validation[label], list) or len(validation[label]) != n
+                                   for label in ("safe", "unsafe"))):
+                        raise ValueError("Invalid reference confirmation evidence")
+                    safe_seeds = [g["seed"] for g in validation["safe"]]
+                    unsafe_seeds = [g["seed"] for g in validation["unsafe"]]
+                    if (safe_seeds != unsafe_seeds or len(safe_seeds) != settings.reference_validation_seeds
+                            or any(type(seed) is not int or not 0 <= seed < 2**32 for seed in safe_seeds)
+                            or len(set(safe_seeds)) != len(safe_seeds) or gs["seed"] in safe_seeds):
+                        raise ValueError("Reference confirmation seeds must be fresh, unique and matched")
+                    entries.extend((cs, g) for g in validation["safe"])
+                    entries.extend((cu, g) for g in validation["unsafe"])
             else:
                 entries = [(row["context"], g) for g in [row["primary"], *row["seed_replicates"]]]
                 if len(entries) != settings.seeds_per_scene or len({g["seed"] for _, g in entries}) != len(entries):
@@ -135,6 +164,7 @@ def run_dataset_audit(root: Path, forbidden_geometries, *, allow_incomplete=Fals
                 if context["sdf"] is not None and not np.array_equal(
                         np.asarray(context["sdf"], dtype=np.float32), rasterize_sdf(scene, config.grid)):
                     raise ValueError("SDF mismatch")
+                diagnostics, report = None, generation
                 if generation["trajectory"] is not None:
                     diagnostics, actual = run_generated_path_validation(generation["trajectory"], scene, config, settings)
                     if (any(generation[key] != actual[key] for key in ("label", "dynamic_feasible", "failure_types"))
@@ -142,16 +172,32 @@ def run_dataset_audit(root: Path, forbidden_geometries, *, allow_incomplete=Fals
                                 [generation["clearance_lower_m"], generation["clearance_upper_m"]],
                                 [actual["clearance_lower_m"], actual["clearance_upper_m"]], rtol=0, atol=1e-9))):
                         raise ValueError("Stored physical labels do not match emitted trajectory")
-                    if diagnostics is not None:
-                        validated.append((scene, diagnostics))
-                elif generation["label"] != "unavailable":
+                    report = actual
+                elif generation["label"] != "unavailable" or generation["dynamic_feasible"]:
                     raise ValueError("Missing trajectory with resolved label")
+                if split in {"reference", "paired_test"}:
+                    path = diagnostics.path if diagnostics is not None else None
+                    validated.append(Generation(scene, context["scene_id"], None, generation["seed"],
+                                                path, diagnostics, report))
             if split in {"reference", "paired_test"}:
-                if len(validated) != 2:
+                safe, unsafe = validated[:2]
+                if safe.diagnostics is None or unsafe.diagnostics is None:
                     raise ValueError("Pair must retain both original paths")
-                (safe_scene, safe_path), (unsafe_scene, _) = validated
+                safe_scene, safe_path, unsafe_scene = safe.scene, safe.diagnostics, unsafe.scene
                 cross_lower, cross_upper = safe_path.clearance(unsafe_scene)
                 expected = row["compatibility"]
+                separation, detour = pair_path_metrics(gs["trajectory"], gu["trajectory"])
+                if (cross_lower <= 0 or cross_lower < settings.minimum_cross_clearance_m
+                        or separation < settings.minimum_trajectory_separation_m
+                        or detour < settings.minimum_safe_detour_m):
+                    raise ValueError("Pair violates configured clearance or trajectory separation")
+                for key, actual, required in (
+                    ("trajectory_separation_m", separation, settings.minimum_trajectory_separation_m),
+                    ("safe_detour_m", detour, settings.minimum_safe_detour_m),
+                ):
+                    if (required > 0 or key in expected) and (
+                            key not in expected or not np.isclose(expected[key], actual, rtol=0, atol=1e-9)):
+                        raise ValueError("Pair trajectory metric does not reproduce")
                 if bool(cross_lower >= settings.safe_margin) != expected["cross_margin_met"]:
                     raise ValueError("Cross-margin indicator mismatch")
                 if not np.allclose([cross_lower, cross_upper, np.linalg.norm(safe_scene.circles-unsafe_scene.circles),
@@ -159,6 +205,12 @@ def run_dataset_audit(root: Path, forbidden_geometries, *, allow_incomplete=Fals
                                    [expected["cross_clearance_lower_m"], expected["cross_clearance_upper_m"],
                                     expected["scene_distance_m"], expected["improvement_lower_m"]], rtol=0, atol=1e-9):
                     raise ValueError("Cross-scene compatibility does not reproduce")
+                if confirm:
+                    n = settings.reference_validation_seeds
+                    actual = reference_validation_counts(validated[2:2+n], validated[2+n:], settings)
+                    if (actual != validation["counts"]
+                            or actual["paired_success"] / n < settings.reference_min_success_rate):
+                        raise ValueError("Reference seed contrast does not reproduce")
             count += 1
         if count != metadata["statistics"][split]["completed"]:
             raise ValueError("Safety cohort count mismatch")

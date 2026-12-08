@@ -1,0 +1,124 @@
+"""H1: independent obstacle scenes and original frozen-model generations."""
+
+from collections import Counter
+from dataclasses import replace
+from pathlib import Path
+
+import numpy as np
+
+from backend.experiments.local_sdf_safety.sample_safety_pairs import (
+    Generation,
+    generate_model_reference,
+)
+from backend.src.expert.storage import publish_jsonl, publish_record
+from backend.src.trajectory_flow.generate_local_scenes import (
+    rasterize_sdf,
+    run_local_scene_generation,
+)
+
+# Shared late, positive-lateral obstacle stress population. The failed reference
+# run showed substantially more collisions here; all splits still use it unchanged.
+OBSTACLE_X_FRACTION = (.60, .65)
+OBSTACLE_Y_M = (.30, .55)
+OBSTACLE_RADIUS_M = (.50, .70)
+
+# In-distribution obstacle geometry for the controlled conditioning fault.
+FAULT_X_FRACTION = (.45, .55)
+FAULT_Y_M = (.10, .25)
+FAULT_RADIUS_M = (.40, .55)
+
+
+def generation_record(g: Generation) -> dict:
+    """Retain physical geometry and original XY; caller records raster visibility."""
+    s = g.scene
+    return dict(scene_id=g.scene_id, geometry_id=s.geometry_id, seed=g.seed,
+                origin=list(s.frame.origin), heading=s.frame.heading, polygon=s.polygon.tolist(),
+                circles=s.circles.tolist(), goal=s.goal.tolist(), speed=s.speed, scenario=s.scenario,
+                sdf_available=g.sdf is not None, trajectory=None if g.path is None else g.path.tolist(),
+                **g.report)
+
+
+def anchor_label(g: Generation, safety) -> str | None:
+    """Selection ONLY for references: wide safe or witnessed deep obstacle collision."""
+    report = g.report
+    if not report['dynamic_feasible'] or g.path is None or g.diagnostics is None:
+        return None
+    if (report['label'] == 'safe' and report['clearance_lower_m'] >= safety.safe_margin
+            and np.max(np.abs(g.path[:, 1])) >= safety.minimum_safe_detour_m):
+        return 'safe'
+    if report['label'] == 'unsafe' and report['clearance_upper_m'] <= -safety.unsafe_margin:
+        center, radius = g.scene.circles[0, :2], g.scene.circles[0, 2]
+        # A sampled point on the existing cubic is a witness of obstacle overlap,
+        # not merely a road-boundary violation or a lower-bound warning.
+        obstacle_upper = (np.linalg.norm(g.diagnostics.dense - center, axis=1).min()
+                          - radius - g.diagnostics.radius + g.diagnostics.guard)
+        if obstacle_upper <= -safety.unsafe_margin:
+            return 'unsafe'
+    return None
+
+
+def run_independent_cohort(config, safety, sampler, output: Path, split: str, *,
+                           seed: int, count: int, budget: int,
+                           used_geometries: set[str], obstacle_fault: bool = False) -> list[Generation]:
+    """Reference: count per class. Other splits: count unconditional primary draws.
+
+    Reserve every attempted geometry across splits, including rejected references.
+    A duplicate geometry consumes budget but never produces an overlapping row.
+    No seed retries or class-based selection in calibration/test. Fault mode
+    assigns a hidden obstacle independently of the physical scene and seed.
+    Output is a record of every generated candidate, plus an explicit completeness receipt.
+    """
+    if split not in ('reference', 'calibration', 'generalization_test'):
+        raise ValueError('Unknown independent cohort')
+    if not 1 <= count <= 5000 or not count <= budget <= 10000:
+        raise ValueError('Invalid cohort count or budget')
+    streams = np.random.SeedSequence([seed, ('reference', 'calibration', 'generalization_test').index(split)]).spawn(3)
+    scene_rng, seed_rng, fault_rng = map(np.random.default_rng, streams)
+    references = split == 'reference'
+    accepted, rows, labels, selected = [], [], Counter(), Counter()
+    duplicate = 0
+    fault_counts = {'visible': Counter(), 'hidden': Counter()}
+    x_range, y_range, r_range = ((FAULT_X_FRACTION, FAULT_Y_M, FAULT_RADIUS_M)
+                                 if obstacle_fault else (OBSTACLE_X_FRACTION, OBSTACLE_Y_M, OBSTACLE_RADIUS_M))
+    for attempt in range(budget):
+        scene = run_local_scene_generation(scene_rng, 'detour', config.dataset,
+                                           int(scene_rng.choice((-1, 1))))
+        if scene.geometry_id in used_geometries:
+            duplicate += 1
+            continue
+        used_geometries.add(scene.geometry_id)
+        # Straight, aligned roads from the wide-detour preset. Both visibility
+        # states use the same physical obstacle distribution.
+        circle = np.array([[scene.goal[0] * scene_rng.uniform(*x_range),
+                            scene_rng.uniform(*y_range),
+                            scene_rng.uniform(*r_range)]])
+        scene = replace(scene, circles=circle)
+        hidden = obstacle_fault and bool(fault_rng.integers(2))
+        # Keep the real obstacle in scene for validation and context KNN. Only
+        # the model input raster loses the obstacle; the road remains visible.
+        sdf = (rasterize_sdf(replace(scene, circles=np.empty((0, 3))), config.grid)
+               if hidden else None)
+        g = generate_model_reference(scene, f'{split}-{attempt:06d}',
+                                     int(seed_rng.integers(2**32)), config, safety, sampler, sdf=sdf)
+        labels[g.report['label']] += 1
+        fault_counts['hidden' if hidden else 'visible'][g.report['label']] += 1
+        label = anchor_label(g, safety) if references else None
+        keep = not references or (label is not None and selected[label] < count)
+        rows.append(dict(generation_record(g), selected=keep, anchor_label=label,
+                         obstacle_visible=not hidden))
+        if keep:
+            accepted.append(g)
+            if references:
+                selected[label] += 1
+        if len(accepted) == count * (2 if references else 1):
+            break
+    complete = len(accepted) == count * (2 if references else 1)
+    publish_jsonl(output / f'{split}.jsonl', rows)
+    publish_record(output / f'{split}_receipt.json', dict(complete=complete, requested=count,
+                   attempts=len(rows)+duplicate, duplicate_geometries=duplicate, labels=dict(labels),
+                   selected=dict(selected), completed=len(accepted),
+                   visibility_labels={name: dict(counts) for name, counts in fault_counts.items()}))
+    if not complete:
+        raise ValueError(f'{split}: insufficient yield; labels={dict(labels)}, selected={dict(selected)}; '
+                         'see cohort receipt; no manufactured failures or relaxed criteria')
+    return accepted

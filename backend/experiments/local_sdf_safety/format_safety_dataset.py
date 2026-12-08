@@ -15,9 +15,17 @@ import numpy as np
 import scipy
 
 from backend.experiments.local_sdf_safety.safety_dataset_config import SafetySettings
-from backend.experiments.local_sdf_safety.sample_safety_pairs import Generation, Sampler, generate_model_reference, run_pair_search
+from backend.experiments.local_sdf_safety.sample_safety_pairs import (
+    Generation,
+    Sampler,
+    confirm_reference_pair,
+    generate_model_reference,
+    run_pair_search,
+)
 from backend.src.common.storage import calculate_file_sha256, write_json
-from backend.src.trajectory_flow.generate_local_scenes import SCENARIOS, run_local_scene_generation
+from backend.src.trajectory_flow.generate_local_scenes import (
+    run_local_scene_generation,
+)
 from backend.src.trajectory_flow.local_dataset_config import LocalDatasetConfig
 
 SPLITS = ("reference", "calibration", "paired_test", "generalization_test")
@@ -76,19 +84,23 @@ def run_safety_dataset_generation(config: LocalDatasetConfig, settings: SafetySe
     stats, files, missing = {}, {}, {}
     remaining_candidates = settings.max_total_candidates - (
         settings.calibration_scenes + settings.generalization_scenes) * settings.seeds_per_scene
-    if remaining_candidates < 2 * settings.candidate_budget:
+    if remaining_candidates < settings.reference_attempt_budget + settings.paired_test_reserve:
         raise ValueError("Candidate budget cannot cover one attempt in each paired split")
     try:
         for split_index, split in enumerate(SPLITS):
             paired = split in {"reference", "paired_test"}
-            scenarios = SCENARIOS[1:] if paired else SCENARIOS
-            # Independent RNG streams for geometry, perturbations and diffusion seeds.
-            streams = np.random.SeedSequence([settings.seed, 0x53414645, split_index]).spawn(3)
-            scene_rng, perturb_rng, seed_rng = map(np.random.default_rng, streams)
+            scenarios = tuple(s for s in config.dataset.scenarios if not paired or s != "clear")
+            # The fourth stream leaves the original three streams unchanged.
+            streams = np.random.SeedSequence([settings.seed, 0x53414645, split_index]).spawn(4)
+            scene_rng, perturb_rng, seed_rng, confirmation_rng = map(np.random.default_rng, streams)
+            confirm = split == "reference" and settings.reference_validation_seeds > 0
+            attempt_budget = settings.reference_attempt_budget if confirm else settings.candidate_budget
             attempted, counts, reasons, pair_rejections, labels, failures = (Counter() for _ in range(6))
             metrics = {name: [] for name in ("scene_distance_m", "cross_clearance_lower_m", "improvement_lower_m",
+                                            "trajectory_separation_m", "safe_detour_m",
                                             "clearance_lower_m", "clearance_upper_m")}
             ambiguity, candidate_labels, primary_labels = Counter(), Counter(), Counter()
+            confirmation_totals = Counter()
             obstacle_counts, turns = Counter(), Counter()
             total_candidates = total_generations = cross_margin = 0
             completed = 0
@@ -96,10 +108,12 @@ def run_safety_dataset_generation(config: LocalDatasetConfig, settings: SafetySe
             with file.open("w", encoding="utf-8", newline="\n") as stream:
                 for slot in range(sizes[split]):
                     scenario = scenarios[slot % len(scenarios)]
-                    limit = settings.max_total_candidates // settings.candidate_budget if paired else 1
+                    limit = settings.max_total_candidates // attempt_budget if paired else 1
+                    if confirm:
+                        limit = min(limit, settings.pair_attempts_per_target)
                     for attempt in range(limit):
-                        reserved_for_test = settings.candidate_budget if split == "reference" else 0
-                        if paired and remaining_candidates < settings.candidate_budget + reserved_for_test:
+                        reserved_for_test = settings.paired_test_reserve if split == "reference" else 0
+                        if paired and remaining_candidates < attempt_budget + reserved_for_test:
                             break
                         attempted[scenario] += 1
                         base_id = f"{split}-{slot:06d}-{attempt:04d}"
@@ -115,8 +129,9 @@ def run_safety_dataset_generation(config: LocalDatasetConfig, settings: SafetySe
                                                 replace=False).tolist()
                         if paired:
                             remaining_candidates -= settings.candidate_budget
+                            strong = split == "reference" and settings.reference_pair_order == "mixed" and slot % 2 == 0
                             pair, search = run_pair_search(scene, base_id, int(seeds[0]), perturb_rng,
-                                                          config, settings, sampler)
+                                                          config, settings, sampler, strong=strong)
                             total_candidates += search["attempts"]
                             total_generations += search["generations"]
                             reasons.update(search["reasons"])
@@ -124,6 +139,25 @@ def run_safety_dataset_generation(config: LocalDatasetConfig, settings: SafetySe
                             pair_rejections.update(search.get("pair_rejections", {}))
                             if pair is None:
                                 continue
+                            validation = None
+                            if confirm:
+                                remaining_candidates -= 2 * settings.reference_validation_seeds
+                                safe_runs, unsafe_runs, evidence = confirm_reference_pair(
+                                    pair, base_id, confirmation_rng, config, settings, sampler)
+                                confirmation_totals.update(evidence)
+                                confirmation_totals["seed_pairs"] += len(safe_runs)
+                                confirmation_totals["screened_pairs"] += 1
+                                total_candidates += len(safe_runs) + len(unsafe_runs)
+                                total_generations += len(safe_runs) + len(unsafe_runs)
+                                for g in (*safe_runs, *unsafe_runs):
+                                    candidate_labels[g.report["label"]] += 1
+                                    reasons.update(g.report["failure_types"])
+                                if evidence["paired_success"] / settings.reference_validation_seeds < settings.reference_min_success_rate:
+                                    pair_rejections["reference_seed_contrast_failed"] += 1
+                                    continue
+                                validation = {"safe": [_generation_record(g) for g in safe_runs],
+                                              "unsafe": [_generation_record(g) for g in unsafe_runs],
+                                              "counts": evidence}
                             s, u, compatibility = pair
                             record = {"base_id": base_id, "pair_id": base_id, "geometry_id": scene.geometry_id,
                                       "scenario": scenario, "split": split, "base_circles": scene.circles.tolist(),
@@ -131,8 +165,14 @@ def run_safety_dataset_generation(config: LocalDatasetConfig, settings: SafetySe
                                       "unsafe": {"context": _context_record(u), "generation": _generation_record(u)},
                                       "compatibility": compatibility, "search": search}
                             generations = [s,u]
+                            if validation is not None:
+                                record["reference_validation"] = validation
+                                generations.extend(safe_runs + unsafe_runs)
+                            if split == "reference" and (confirm or settings.reference_pair_order == "mixed"):
+                                record["search"]["pair_order"] = "strong" if strong else "nearest"
                             cross_margin += int(compatibility["cross_margin_met"])
-                            for name in ("scene_distance_m", "cross_clearance_lower_m", "improvement_lower_m"):
+                            for name in ("scene_distance_m", "cross_clearance_lower_m", "improvement_lower_m",
+                                         "trajectory_separation_m", "safe_detour_m"):
                                 metrics[name].append(compatibility[name])
                         else:
                             first = generate_model_reference(scene, base_id, int(seeds[0]), config, settings, sampler)
@@ -149,7 +189,7 @@ def run_safety_dataset_generation(config: LocalDatasetConfig, settings: SafetySe
                                       "seed_replicates": [_generation_record(g) for g in generations[1:]],
                                       "seed_diagnostics": diagnostic}
                         # Count each distinct exported condition, not repeated seeds.
-                        for g in generations if paired else generations[:1]:
+                        for g in generations[:2] if paired else generations[:1]:
                             obstacle_counts[len(g.scene.circles)] += 1
                             middle = len(g.scene.polygon) // 2
                             center = (g.scene.polygon[:middle] + g.scene.polygon[middle:][::-1]) / 2
@@ -180,7 +220,7 @@ def run_safety_dataset_generation(config: LocalDatasetConfig, settings: SafetySe
                             "rejected_base_scenes": sum(attempted.values()) - completed,
                             "scene_rejection_rate": (sum(attempted.values()) - completed) / max(1,sum(attempted.values())),
                             "candidate_attempts": total_candidates, "candidate_generations": total_generations,
-                            "candidate_not_exported_fraction": (1 - 2*completed / max(1,total_candidates)) if paired else None,
+                            "candidate_not_exported_fraction": (1 - 2*completed*(1 + (settings.reference_validation_seeds if confirm else 0)) / max(1,total_candidates)) if paired else None,
                             "candidate_failure_types": dict(reasons), "candidate_labels": dict(candidate_labels),
                             "primary_labels": dict(primary_labels), "pair_rejections": dict(pair_rejections),
                             "exported_labels_including_replicates": dict(labels), "exported_failure_types": dict(failures),
@@ -190,6 +230,8 @@ def run_safety_dataset_generation(config: LocalDatasetConfig, settings: SafetySe
                             "empirical_identical_condition_error_floor": ambiguity["minimum_binary_errors"] / ambiguity["resolved"] if not paired and ambiguity["resolved"] else None,
                             "primary_both_clearance_classes_present": bool(primary_labels["safe"] and primary_labels["unsafe"]) if not paired else None,
                             "primary_unresolved": primary_labels["indeterminate"] + primary_labels["unavailable"] if not paired else None}
+            if confirm:
+                stats[split]["reference_confirmation"] = dict(confirmation_totals)
             files[file.name] = calculate_file_sha256(file)
         # Save attempted identities, including rejected groups, so overlap audits
         # do not accidentally exclude unsuccessful searches.
@@ -204,7 +246,10 @@ def run_safety_dataset_generation(config: LocalDatasetConfig, settings: SafetySe
                     "statistics": stats, "runtime": {"python": platform.python_version(), "numpy": np.__version__, "scipy": scipy.__version__},
                     "label_semantics": "clearance only; dynamic failures separately retained; unresolved bounds are indeterminate",
                     "primary_policy": "one independently seeded primary generation per representative base; replicates diagnostics only",
-                    "pair_policy": "same seed, differing raster conditioning; prefer full cross margin then minimum sampled scene distance"}
+                    "pair_policy": ("same seed, differing SDF; full cross margin, maximum trajectory separation, minimum scene distance"
+                                    if settings.minimum_trajectory_separation_m > 0 else
+                                    "same seed, differing raster conditioning; prefer full cross margin then configured reference order or minimum scene distance"),
+                    "reference_confirmation_policy": "fresh shared seeds; joint own-scene margins, cross safe margin and improvement; all attempts count" if settings.reference_validation_seeds else None}
         write_json(root / "metadata.json", metadata)
         if output.exists():
             raise ValueError("Output appeared during generation")

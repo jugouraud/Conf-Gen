@@ -131,8 +131,9 @@ def rasterize_sdf(scene: LocalScene, grid: Grid) -> np.ndarray:
 def run_local_scene_generation(rng: np.random.Generator, scenario: str, settings,
                                side: int) -> LocalScene:
     """Sample a new open road segment; one geometry belongs to one base scene."""
-    if scenario not in SCENARIOS or side not in (-1, 1):
+    if scenario not in settings.scenarios or side not in (-1, 1):
         raise ValueError("Unknown scenario or sampling side")
+    wide = settings.experiment_mode == "wide_detour"
     length = rng.uniform(*settings.goal_distance)
     # A clear scene is the straight-line control case. Curved roads remain
     # available for obstacle-bearing scenarios, where the geometry can require
@@ -153,9 +154,9 @@ def run_local_scene_generation(rng: np.random.Generator, scenario: str, settings
     # Keep the sampled pose inside the road after the configured vehicle
     # footprint and clearance margin (the local-SDF vehicle radius is 0.25 m).
     usable_half_width = max(0.0, width / 2 - 0.25 - settings.clearance)
-    start = np.array([0., rng.uniform(-usable_half_width, usable_half_width)])
+    start = np.array([0., 0. if wide else rng.uniform(-usable_half_width, usable_half_width)])
     heading = rng.uniform(-settings.heading_offset, settings.heading_offset)
-    goal_offset = rng.uniform(-usable_half_width, usable_half_width)
+    goal_offset = 0. if wide else rng.uniform(-usable_half_width, usable_half_width)
     goal = np.array([length, 0.5 * curvature * length**2 + goal_offset])
     # Canonical road -> random absolute pose -> vehicle-centred frame.
     yaw = rng.uniform(-np.pi, np.pi)
@@ -166,7 +167,12 @@ def run_local_scene_generation(rng: np.random.Generator, scenario: str, settings
         return frame.to_local(placement.to_world(points))
 
     circles = []
-    if scenario != "clear":
+    if wide and scenario == "detour":
+        # Slight offset makes the intended side observable in the SDF; mirroring
+        # balances left/right without supplying a guidance token to the model.
+        circles.append((length * rng.uniform(0.45, 0.55),
+                        -side * rng.uniform(0.10, 0.25), rng.uniform(*settings.obstacle_radius)))
+    elif scenario != "clear":
         obstacle_x = length * rng.uniform(0.38, 0.62)
         obstacle_y = 0.5 * curvature * obstacle_x**2
         radius = rng.uniform(*settings.obstacle_radius)

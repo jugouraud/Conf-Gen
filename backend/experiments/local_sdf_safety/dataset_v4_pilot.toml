@@ -1,0 +1,13 @@
+# Cheap yield diagnostic; do not use this cohort as an independent final test.
+seed = 20261208
+reference_pairs = 30
+paired_test_pairs = 12
+calibration_scenes = 40
+generalization_scenes = 40
+seeds_per_scene = 3
+pair_attempts_per_target = 30
+candidate_budget = 25
+max_total_candidates = 65000
+reference_validation_seeds = 16
+reference_min_success_rate = 0.9
+reference_pair_order = "mixed"

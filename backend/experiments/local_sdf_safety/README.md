@@ -142,6 +142,53 @@ variation is counted separately. These are empirical ambiguity diagnostics, not
 measured AUROC/FNR or a guarantee of population error; diagnostic replicates are
 not independent conformal calibration units. No seed-only pairs are exported.
 
+## V4: reference-only multi-seed contrast
+
+Use `--config backend/experiments/local_sdf_safety/dataset_v4_pilot.toml` first.
+The default `dataset.toml` and explicit `dataset_v4.toml` request 500 reference pairs, 30 selected
+paired-test pairs and 400 representative scenes in each calibration/test split.
+Omitting `--config` now selects full V4 on the next invocation; running jobs retain
+their loaded settings. In the new reference policy, the existing
+bounded candidate search screens on one seed, with mixed ordering alternating
+nearest-scene and largest conservative cross-clearance contrast among compatible
+candidates. One selected pair per geometry is confirmed on 16 fresh shared
+seeds; a failed pair rejects the entire reference geometry. No signature,
+conformal threshold, or repair result participates in selection.
+
+Both paths must be dynamically feasible and meet their own-scene margins. In
+addition the safe path must have at least the safe margin in the unsafe member's
+physical scene, with the required conservative clearance improvement over the
+unsafe path there. At least 15 of the 16 paired seeds must meet ALL conditions.
+Unavailable/indeterminate/infeasible samples count as failures, not exclusions.
+This is empirical anchor-quality filtering, not a confidence bound. The unsafe
+scene is the common contrast evaluation environment; each stored SDF still
+matches its own physical scene, preserving exact model replay and audit.
+
+The screening witnesses retain the original `safe`/`unsafe` record shape.
+`reference_validation` stores both lists of fresh original generations and
+aggregate counts. The audit checks matched fresh seeds, revalidates the paths,
+and recomputes joint success. Metadata counts confirmation work even on rejected
+geometries. Reference search is limited by `pair_attempts_per_target` and the
+total candidate budget, including confirmation rollouts; reserve work for the
+paired-test cohort. Incomplete reference yield is an explicit failure; do not
+reduce margins after looking at a final test. Other splits keep their original
+selection and seed streams. The pilot uses a different seed from the full run.
+
+For dataset-only ablations, copy the full config into fresh development configs:
+(1) original reference count and single seed, (2) larger count and single seed,
+(3) larger count, confirmation and `reference_pair_order = "nearest"`, (4) mixed
+ordering with confirmation. Keep seed, representative counts and all detector
+and repair options fixed across these development runs; regenerate calibration
+thresholds per bank. Confirm the representative JSONL hashes match across runs.
+The existing detector chooses unconditional probe initial conditions from the
+first reference rows, so the realized fixed probe bank may vary; the unchanged
+probe algorithm is not a guarantee of identical states. For a strict controlled
+comparison audit the saved `reference_bank.npz` probe arrays; do not attribute
+any differences exclusively to anchor labels if probes differ. Use a new frozen
+independent final cohort after dataset design selection. Do not interpret improved
+condition-level discrimination as seed-specific identifiability or improved
+physical repair without measuring those outcomes.
+
 ## Verification and maintenance
 
 Tests target actual physical diagnostics, candidate budgets, identical-SDF

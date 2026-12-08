@@ -6,7 +6,9 @@ import numpy as np
 from numpy.polynomial import Polynomial
 
 from backend.src.trajectory_flow.generate_local_scenes import Grid, LocalScene
-from backend.src.trajectory_flow.validate_local_reference import run_reference_validation
+from backend.src.trajectory_flow.validate_local_reference import (
+    run_reference_validation,
+)
 
 
 def build_reference_spline(scene: LocalScene, duration: float, amplitude: float,
@@ -27,11 +29,11 @@ def build_reference_spline(scene: LocalScene, duration: float, amplitude: float,
 
 def run_local_reference_sampling(scene: LocalScene, rng: np.random.Generator,
                                  settings, vehicle, *, grid: Grid | None = None) -> tuple[list[dict], Counter]:
-    """Prefer feasible zero-detour references, then search increasing deviations.
+    """Sample physically validated references under the configured policy.
 
-    A zero amplitude preserves initial heading and steering, so an off-axis
-    goal still requires a smooth lateral transition. Scenario names never
-    determine whether a detour is necessary.
+    Efficient mode prefers zero detour, then searches increasing deviations.
+    Wide-detour mode deliberately samples large preferred-side deviations on
+    obstacle scenes; clear scenes remain direct controls.
     """
     accepted, rejected = [], Counter()
     duration = settings.horizon * settings.dt
@@ -56,9 +58,21 @@ def run_local_reference_sampling(scene: LocalScene, rng: np.random.Generator,
         else:
             accepted.append(row)
 
+    budget = settings.candidates_per_side
+    if settings.experiment_mode == "wide_detour" and scene.scenario == "detour":
+        for _ in range(budget):
+            amplitude = scene.preferred_side * rng.uniform(*settings.lateral_deviation)
+            speed_shape = rng.uniform(-settings.speed_variation, settings.speed_variation)
+            row = candidate(amplitude, speed_shape, 0.)
+            if row is not None:
+                retain(row)
+                if len(accepted) == quota:
+                    break
+        # No smaller/other-side fallback; the caller rejects incomplete scenes.
+        return accepted, rejected
+
     # Test the nominal speed profile first. Additional direct references vary
     # longitudinal timing, not the detour amplitude.
-    budget = settings.candidates_per_side
     speed_offset = settings.speed_variation * rng.choice((-1, 1))
     direct_budget = max(quota, budget) if speed_offset else 1
     for i in range(direct_budget):
@@ -69,7 +83,7 @@ def run_local_reference_sampling(scene: LocalScene, rng: np.random.Generator,
             retain(row)
             if len(accepted) == quota:
                 break
-    if accepted:
+    if accepted or settings.experiment_mode == "wide_detour":
         # Never invent a detour merely to fill a diversity quota. The dataset
         # orchestrator rejects an incomplete scene and samples a fresh one.
         return accepted, rejected

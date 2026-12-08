@@ -15,10 +15,14 @@ import scipy
 
 from backend.src.common.storage import calculate_file_sha256, write_json
 from backend.src.trajectory_flow.generate_local_scenes import (
-    SCENARIOS, forbidden_distance, rasterize_sdf, run_local_scene_generation,
+    forbidden_distance,
+    rasterize_sdf,
+    run_local_scene_generation,
 )
 from backend.src.trajectory_flow.local_dataset_config import SPLITS, LocalDatasetConfig
-from backend.src.trajectory_flow.sample_local_references import run_local_reference_sampling
+from backend.src.trajectory_flow.sample_local_references import (
+    run_local_reference_sampling,
+)
 
 SCHEMA = "local-sdf-nominal-v1"
 
@@ -63,7 +67,7 @@ def run_local_dataset_generation(config: LocalDatasetConfig, output: Path,
     root = Path(tempfile.mkdtemp(prefix=f".{output.name}-", dir=output.parent))
     (root / "scenes").mkdir()
     cfg, grid, vehicle = config.dataset, config.grid, config.vehicle
-    groups = [(split, scenario, i) for split in SPLITS for scenario in SCENARIOS
+    groups = [(split, scenario, i) for split in SPLITS for scenario in cfg.scenarios
               for i in range(cfg.groups(split))]
     seeds = np.random.SeedSequence(cfg.seed).spawn(len(groups))
     used, records = set(), []
@@ -71,7 +75,7 @@ def run_local_dataset_generation(config: LocalDatasetConfig, output: Path,
     accepted_candidates, discarded_candidates = 0, 0
     stats = {split: {s: {"groups": 0, "scenes": 0, "targets": 0, "left": 0, "right": 0, "direct": 0,
                          "both_sides_scenes": 0, "obstacle_counts": Counter()}
-                     for s in SCENARIOS} for split in SPLITS}
+                     for s in cfg.scenarios} for split in SPLITS}
     clearance_values = {split: [] for split in SPLITS}
     try:
         for group_number, ((split, scenario, index), seed) in enumerate(zip(groups, seeds, strict=True), 1):
@@ -141,7 +145,9 @@ def run_local_dataset_generation(config: LocalDatasetConfig, output: Path,
                                                                 np.quantile(values, [0,.05,.5,.95,1]).tolist(), strict=True))
                                                 for split, values in clearance_values.items()},
                     "split_policy": "geometry family assigned before sampling; mirrored siblings stay together",
-                    "reference_policy": "zero detour first; speed diversity; increasing signed detours only if no direct candidate passes",
+                    "reference_policy": ("direct clear scenes; mandatory preferred-side wide detour on obstacle scenes"
+                                         if cfg.experiment_mode == "wide_detour" else
+                                         "zero detour first; speed diversity; increasing signed detours only if no direct candidate passes"),
                     "target_semantics": "XY at fixed physical nodes; full bicycle state and continuous polynomial witness retained; no safety labels"}
         write_json(root / "metadata.json", metadata)
         if output.exists():
