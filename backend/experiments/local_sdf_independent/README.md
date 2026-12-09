@@ -141,3 +141,47 @@ The sampler double in the cohort test only tests data contracts and is not
 model evidence. Full real-model validation requires a trained wide-detour
 checkpoint. First inspect reference yield and class counts, then detection
 and mixed repair; only increase complexity after the POC is satisfactory.
+
+## Repair-strength ablation (optional)
+
+Reuse the trained wide-detour checkpoint; generate reference, calibration and
+fresh test cohorts only once. Add `--strength-ablation` to the obstacle-fault
+POC, for example:
+
+```bash
+uv run python -m backend.experiments.local_sdf_independent.pipeline \
+  --training-dataset runs/wide-data --checkpoint runs/wide-model \
+  --sha256 TRUSTED_WEIGHTS_SHA256 --output runs/repair-strength-ablation \
+  --obstacle-fault --strength-ablation \
+  --anchors 30 --reference-budget 1000 --calibration 200 --test 200 \
+  --k 5 --intervals 10 --seed 20261213
+```
+
+The original `repairs.jsonl` and `repair_report.json` remain the minimum
+signature-accepted baseline. The four fixed-strength policies (.75, .8, .9, 1.0) each
+require the same signature acceptance and actual-field verification before
+sampling. All policies retain the original selected anchor, seed, context and
+solver. Duplicate constant strengths reuse the same result. At most five
+repaired samples and one original replay are needed per flagged input.
+
+`repair_ablation/comparison.json` compares these policies and `physical_gate`,
+which selects the smallest tested strength with a signature-accepted,
+collision-free, dynamically feasible output. It reuses the generated samples;
+this is an offline policy comparison, not a latency benchmark. Per-policy
+JSONL and reports are in `repair_ablation/<policy>/`. The original path is
+retained for outcome accounting on failure, not as a safe reference to release.
+`no_physical_candidate_n` counts flags with no admissible sampled output;
+`any_signature_accepted_n` counts flags with at least one completed candidate
+having an accepted signature, even when the physical gate rejects all of them.
+All original flags remain in the denominators. Only the physical-gate variant
+uses trusted scene geometry for schedule selection. No recalibration between
+policies, new seed search, restored obstacle SDF, MPC, or repaired-output
+conformal coverage is implied. Without the flag the original behavior remains.
+Choose the policy before a fresh independent final test; do not tune on that test.
+
+```bash
+uv run pytest tests/unit/test_local_sdf_independent_repair.py \
+  tests/unit/test_local_sdf_independent_scoring.py \
+  tests/unit/test_local_sdf_independent_cohort.py \
+  tests/unit/test_local_sdf_repair.py
+```

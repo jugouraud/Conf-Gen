@@ -16,6 +16,9 @@ from backend.experiments.local_sdf_detection.calibrate_detection import (
 from backend.experiments.local_sdf_detection.evaluate_detection import (
     run_detection_evaluation,
 )
+from backend.experiments.local_sdf_independent.evaluate_boundary_projection import (
+    run_boundary_projection_evaluation,
+)
 from backend.experiments.local_sdf_independent.generate_cohort import (
     FAULT_RADIUS_M,
     FAULT_X_FRACTION,
@@ -65,6 +68,10 @@ def run_independent_poc(args: argparse.Namespace) -> dict:
             or not 0 <= args.seed < 2**32):
         raise ValueError('Invalid POC sizes, K, alpha or budget')
     obstacle_fault = getattr(args, 'obstacle_fault', False)
+    strength_ablation = getattr(args, 'strength_ablation', False)
+    final_strength = getattr(args, 'final_strength', None)
+    if final_strength is not None and (strength_ablation or not 0 <= final_strength <= 1):
+        raise ValueError('Final strength must be finite and in [0, 1], without ablation')
     output = args.output.resolve()
     for source in (args.training_dataset, args.checkpoint):
         source = source.resolve()
@@ -137,7 +144,10 @@ def run_independent_poc(args: argparse.Namespace) -> dict:
                 'context_features': ['goal_x_m', 'speed_mps', 'road_width_m', 'obstacle_x_m', 'obstacle_y_m', 'radius_m'],
                 'context_scales': CONTEXT_SCALES.tolist(), 'score': 'minimum Frobenius / sqrt(J) within each class context KNN',
                 'split_policy': 'independent RNG streams; all attempted geometry IDs reserved; one draw per geometry',
-                'repair_policy': 'nearest safe signature in context subset; constant mixed strength; signature-only schedule acceptance',
+                'repair_policy': ('nearest safe signature in context subset; minimum, .75, .8, .9 and 1.0 constant mixed strengths; '
+                                  'signature acceptance for each; physical gate selects least feasible tested candidate'
+                                  if strength_ablation else
+                                  'nearest safe signature in context subset; constant mixed strength; signature-only schedule acceptance'),
             })
             common = dict(seed=args.seed, used_geometries=used, obstacle_fault=obstacle_fault)
             references = run_independent_cohort(config, safety, sampler, output, 'reference',
@@ -159,7 +169,8 @@ def run_independent_poc(args: argparse.Namespace) -> dict:
             detection = run_detection_evaluation({NAME: [g.record(detector) for g in scored]}, thresholds,
                                                   output, split='generalization_test')[0]
             repair = run_independent_repair(scored, detector, thresholds[NAME], safety, output,
-                                            intervals=args.intervals)
+                                            intervals=args.intervals, strength_ablation=strength_ablation,
+                                            fixed_strength=final_strength)
             model.assert_frozen()
             artifacts = {str(p.relative_to(output)): calculate_file_sha256(p) for p in sorted(output.rglob('*'))
                          if p.is_file() and p.name != 'status.json'}
@@ -190,10 +201,30 @@ def main(argv=None) -> int:
     parser.add_argument('--alpha', type=float, default=.05)
     parser.add_argument('--unsafe-alpha', type=float, default=.05)
     parser.add_argument('--intervals', type=int, default=10)
+    parser.add_argument('--strength-ablation', action='store_true',
+                        help='Compare minimum, .75, .8, .9, 1.0 and least physically feasible tested strength')
     parser.add_argument('--seed', type=int, default=20261210)
     parser.add_argument('--threads', type=int, default=2)
     parser.add_argument('--device', choices=('cpu', 'cuda'), default='cpu')
-    print(json.dumps(run_independent_poc(parser.parse_args(argv)), indent=2, allow_nan=False))
+    parser.add_argument('--final-strength', type=float,
+                        help='One finite fixed repair strength in [0, 1], then boundary smoothing and physical gate')
+    args = parser.parse_args(argv)
+    if args.final_strength is not None:
+        if not 0 <= args.final_strength <= 1:
+            parser.error('--final-strength must be finite and in [0, 1]')
+        if args.strength_ablation:
+            parser.error('--final-strength cannot be combined with --strength-ablation')
+        final_output = args.output.resolve().with_name(args.output.resolve().name + '-final')
+        if final_output.exists() or any(
+                final_output == p or final_output in p.parents or p in final_output.parents
+                for p in (args.training_dataset.resolve(), args.checkpoint.resolve())):
+            parser.error('Final output must be a fresh directory separate from frozen inputs')
+    result = run_independent_poc(args)
+    if args.final_strength is not None:
+        final = run_boundary_projection_evaluation(args.output, final_output, repair_policy='minimum',
+                                                   smoothness=10., export_final=True)
+        result = dict(result, final_output=str(final_output), final=final['final'])
+    print(json.dumps(result, indent=2, allow_nan=False))
     return 0
 
 
