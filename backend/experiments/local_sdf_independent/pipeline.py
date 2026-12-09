@@ -70,6 +70,9 @@ def run_independent_poc(args: argparse.Namespace) -> dict:
     obstacle_fault = getattr(args, 'obstacle_fault', False)
     strength_ablation = getattr(args, 'strength_ablation', False)
     final_strength = getattr(args, 'final_strength', None)
+    regime = getattr(args, 'regime', 'obstacle')
+    if regime not in ('obstacle', 'clear') or (regime == 'clear' and (obstacle_fault or final_strength is not None)):
+        raise ValueError('Clear regime requires no obstacle fault or legacy final projection')
     if final_strength is not None and (strength_ablation or not 0 <= final_strength <= 1):
         raise ValueError('Final strength must be finite and in [0, 1], without ablation')
     output = args.output.resolve()
@@ -125,6 +128,8 @@ def run_independent_poc(args: argparse.Namespace) -> dict:
             sources += [f'backend/src/trajectory_flow/{name}.py' for name in (
                 'local_dataset_config', 'generate_local_scenes', 'local_sdf_model', 'read_local_dataset', 'sample', 'train')]
             sources += ['backend/src/expert/config.py', 'backend/src/expert/storage.py', 'backend/src/common/storage.py']
+            if getattr(model.architecture, 'boundary_mode', None) == 'continuous':
+                sources.append('backend/src/trajectory_flow/continuous_local_sdf.py')
             publish_record(output / 'experiment.json', {
                 'schema': 'local-sdf-independent-poc-v1', 'base_commit': '568f51db80b0836a5b45ea6fb73c22c3bb4f50e0',
                 'settings': {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()},
@@ -141,26 +146,29 @@ def run_independent_poc(args: argparse.Namespace) -> dict:
                 'conditioning_fault': {'mode': 'obstacle_omission' if obstacle_fault else 'none',
                                        'probability': .5 if obstacle_fault else 0.,
                                        'physical_scene': 'unchanged; retrieval and validation use real geometry'},
-                'context_features': ['goal_x_m', 'speed_mps', 'road_width_m', 'obstacle_x_m', 'obstacle_y_m', 'radius_m'],
-                'context_scales': CONTEXT_SCALES.tolist(), 'score': 'minimum Frobenius / sqrt(J) within each class context KNN',
+                'context_features': (['goal_x_m', 'speed_mps', 'road_width_m'] +
+                                     ([] if regime == 'clear' else ['obstacle_x_m', 'obstacle_y_m', 'radius_m'])),
+                'context_scales': CONTEXT_SCALES[:3 if regime == 'clear' else 6].tolist(),
+                'score': 'minimum Frobenius / sqrt(J) within each available class context KNN',
                 'split_policy': 'independent RNG streams; all attempted geometry IDs reserved; one draw per geometry',
                 'repair_policy': ('nearest safe signature in context subset; minimum, .75, .8, .9 and 1.0 constant mixed strengths; '
                                   'signature acceptance for each; physical gate selects least feasible tested candidate'
                                   if strength_ablation else
                                   'nearest safe signature in context subset; constant mixed strength; signature-only schedule acceptance'),
             })
-            common = dict(seed=args.seed, used_geometries=used, obstacle_fault=obstacle_fault)
+            common = dict(seed=args.seed, used_geometries=used, obstacle_fault=obstacle_fault, regime=regime)
             references = run_independent_cohort(config, safety, sampler, output, 'reference',
                                                 count=args.anchors, budget=args.reference_budget, **common)
             print('Independent reference quotas filled', flush=True)
             detector = run_prepare_independent_banks(references, config, model, safety, output,
-                                                    seed=args.seed, k=args.k)
+                                                    seed=args.seed, k=args.k, regime=regime)
             del references
             calibration = run_independent_cohort(config, safety, sampler, output, 'calibration',
                                                  count=args.calibration, budget=args.calibration*2, **common)
             scores = run_independent_scoring(calibration, detector)
             thresholds = run_detection_calibration({NAME: [g.record(detector) for g in scores]}, output,
-                                                   alpha=args.alpha, unsafe_alpha=args.unsafe_alpha)
+                                                   alpha=args.alpha, unsafe_alpha=args.unsafe_alpha,
+                                                   safe_only=regime == 'clear')
             del calibration, scores
             print('Calibration frozen; generating independent test cohort', flush=True)
             test = run_independent_cohort(config, safety, sampler, output, 'generalization_test',
@@ -175,7 +183,7 @@ def run_independent_poc(args: argparse.Namespace) -> dict:
             artifacts = {str(p.relative_to(output)): calculate_file_sha256(p) for p in sorted(output.rglob('*'))
                          if p.is_file() and p.name != 'status.json'}
             result = {'detection': detection, 'repair': repair, 'artifacts': artifacts,
-                      'scope': 'independent obstacle-bearing primary draws; not closed-loop or repaired-output coverage'}
+                      'scope': f'independent {regime} primary draws; not closed-loop or repaired-output coverage'}
             if obstacle_fault:
                 result['scope'] = 'synthetic obstacle-conditioning fault mixture; not natural model failure rates; ' + result['scope']
             publish_record(output / 'comparison.json', result)
@@ -191,6 +199,8 @@ def main(argv=None) -> int:
     for name in ('training-dataset', 'checkpoint', 'output'):
         parser.add_argument('--'+name, type=Path, required=True)
     parser.add_argument('--sha256', required=True, help='Trusted weights.pt SHA-256')
+    parser.add_argument('--regime', choices=('obstacle', 'clear'), default='obstacle',
+                        help='Separate physical populations; clear uses a safe-only detector')
     parser.add_argument('--obstacle-fault', action='store_true',
                         help='Controlled POC: central obstacles, 50%% independent SDF omission')
     parser.add_argument('--anchors', type=int, default=100, help='Per-class reference quota')

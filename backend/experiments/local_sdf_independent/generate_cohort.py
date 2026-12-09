@@ -39,13 +39,16 @@ def generation_record(g: Generation) -> dict:
 
 
 def anchor_label(g: Generation, safety) -> str | None:
-    """Selection ONLY for references: wide safe or witnessed deep obstacle collision."""
+    """Selection only: feasible nominal safe, wide safe, or obstacle collision."""
     report = g.report
     if not report['dynamic_feasible'] or g.path is None or g.diagnostics is None:
         return None
+    clear = len(g.scene.circles) == 0
     if (report['label'] == 'safe' and report['clearance_lower_m'] >= safety.safe_margin
-            and np.max(np.abs(g.path[:, 1])) >= safety.minimum_safe_detour_m):
+            and (clear or np.max(np.abs(g.path[:, 1])) >= safety.minimum_safe_detour_m)):
         return 'safe'
+    if clear:
+        return None  # No artificial obstacle-free unsafe references.
     if report['label'] == 'unsafe' and report['clearance_upper_m'] <= -safety.unsafe_margin:
         center, radius = g.scene.circles[0, :2], g.scene.circles[0, 2]
         # A sampled point on the existing cubic is a witness of obstacle overlap,
@@ -59,7 +62,8 @@ def anchor_label(g: Generation, safety) -> str | None:
 
 def run_independent_cohort(config, safety, sampler, output: Path, split: str, *,
                            seed: int, count: int, budget: int,
-                           used_geometries: set[str], obstacle_fault: bool = False) -> list[Generation]:
+                           used_geometries: set[str], obstacle_fault: bool = False,
+                           regime: str = 'obstacle') -> list[Generation]:
     """Reference: count per class. Other splits: count unconditional primary draws.
 
     Reserve every attempted geometry across splits, including rejected references.
@@ -72,7 +76,12 @@ def run_independent_cohort(config, safety, sampler, output: Path, split: str, *,
         raise ValueError('Unknown independent cohort')
     if not 1 <= count <= 5000 or not count <= budget <= 10000:
         raise ValueError('Invalid cohort count or budget')
-    streams = np.random.SeedSequence([seed, ('reference', 'calibration', 'generalization_test').index(split)]).spawn(3)
+    if regime not in ('obstacle', 'clear') or (regime == 'clear' and obstacle_fault):
+        raise ValueError('Invalid physical scene regime or fault mode')
+    entropy = [seed, ('reference', 'calibration', 'generalization_test').index(split)]
+    if regime == 'clear':
+        entropy.append(1)  # Preserve existing obstacle RNG stream exactly.
+    streams = np.random.SeedSequence(entropy).spawn(3)
     scene_rng, seed_rng, fault_rng = map(np.random.default_rng, streams)
     references = split == 'reference'
     accepted, rows, labels, selected = [], [], Counter(), Counter()
@@ -81,7 +90,8 @@ def run_independent_cohort(config, safety, sampler, output: Path, split: str, *,
     x_range, y_range, r_range = ((FAULT_X_FRACTION, FAULT_Y_M, FAULT_RADIUS_M)
                                  if obstacle_fault else (OBSTACLE_X_FRACTION, OBSTACLE_Y_M, OBSTACLE_RADIUS_M))
     for attempt in range(budget):
-        scene = run_local_scene_generation(scene_rng, 'detour', config.dataset,
+        scenario = 'clear' if regime == 'clear' else 'detour'
+        scene = run_local_scene_generation(scene_rng, scenario, config.dataset,
                                            int(scene_rng.choice((-1, 1))))
         if scene.geometry_id in used_geometries:
             duplicate += 1
@@ -89,10 +99,11 @@ def run_independent_cohort(config, safety, sampler, output: Path, split: str, *,
         used_geometries.add(scene.geometry_id)
         # Straight, aligned roads from the wide-detour preset. Both visibility
         # states use the same physical obstacle distribution.
-        circle = np.array([[scene.goal[0] * scene_rng.uniform(*x_range),
-                            scene_rng.uniform(*y_range),
-                            scene_rng.uniform(*r_range)]])
-        scene = replace(scene, circles=circle)
+        if regime == 'obstacle':
+            circle = np.array([[scene.goal[0] * scene_rng.uniform(*x_range),
+                                scene_rng.uniform(*y_range),
+                                scene_rng.uniform(*r_range)]])
+            scene = replace(scene, circles=circle)
         hidden = obstacle_fault and bool(fault_rng.integers(2))
         # Keep the real obstacle in scene for validation and context KNN. Only
         # the model input raster loses the obstacle; the road remains visible.
@@ -110,9 +121,9 @@ def run_independent_cohort(config, safety, sampler, output: Path, split: str, *,
             accepted.append(g)
             if references:
                 selected[label] += 1
-        if len(accepted) == count * (2 if references else 1):
+        if len(accepted) == count * (2 if references and regime == 'obstacle' else 1):
             break
-    complete = len(accepted) == count * (2 if references else 1)
+    complete = len(accepted) == count * (2 if references and regime == 'obstacle' else 1)
     publish_jsonl(output / f'{split}.jsonl', rows)
     publish_record(output / f'{split}_receipt.json', dict(complete=complete, requested=count,
                    attempts=len(rows)+duplicate, duplicate_geometries=duplicate, labels=dict(labels),

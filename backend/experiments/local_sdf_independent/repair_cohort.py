@@ -139,5 +139,22 @@ def run_independent_repair(scored, detector, rules, safety, output: Path, *, int
             publish_record(output / 'repair_ablation' / name / 'repair_report.json', local)
             comparisons[name] = local
         publish_record(output / 'repair_ablation' / 'comparison.json', comparisons)
-        return dict(report, strength_ablation=comparisons)
+        paired = {'total_n': len(scored), 'policies': {}}
+        for name in ('minimum', 'strength_090'):
+            cohort = rows[name]
+            unsafe = [r for r in cohort if r['original']['label'] == 'unsafe']
+            def admissible(r):
+                return (r['status'] in ('unchanged', 'signature_accepted')
+                        and r['effective']['label'] == 'safe' and r['effective']['dynamic_feasible'])
+            recovered = sum(admissible(r) for r in unsafe)
+            paired['policies'][name] = dict(
+                original_unsafe_n=len(unsafe), recovered_n=recovered,
+                unsafe_to_feasible_safe_rate=recovered/len(unsafe) if unsafe else None,
+                validated_n=sum(admissible(r) for r in cohort),
+                abstained_n=sum(not admissible(r) for r in cohort),
+                **{key: comparisons[name][key] for key in (
+                    'signature_acceptance_rate', 'mean_integrated_strength',
+                    'effective_dynamic_failure_n', 'safe_to_unsafe_n')})
+        publish_record(output / 'repair_ablation' / 'minimum_vs_fixed_090.json', paired)
+        return dict(report, strength_ablation=comparisons, minimum_vs_fixed_090=paired)
     return report

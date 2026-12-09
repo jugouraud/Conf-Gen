@@ -118,7 +118,11 @@ def frozen_scores(bank, original, signature: np.ndarray) -> tuple[float, float]:
     return tuple(float(aggregate_anchor_distances(ds, {'method': bank.method})) for ds in distances)
 
 
-def accepts(scores: tuple[float, float], rules: dict) -> bool:
+def accepts(scores: tuple[float, float | None], rules: dict) -> bool:
+    if rules['r_unsafe'] is None:
+        if scores[1] is not None:
+            raise ValueError('Safe-only rule received unsafe score')
+        return bool(np.isfinite(scores[0]) and scores[0] <= rules['r_safe'])
     return not any(joint_flags(*scores, rules['r_safe'], rules['r_unsafe']))
 
 

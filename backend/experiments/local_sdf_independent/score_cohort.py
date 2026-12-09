@@ -21,7 +21,8 @@ class ScoredGeneration:
                     failure_types=g.report['failure_types'], d_safe=None if score is None else score.safe,
                     d_unsafe=None if score is None else score.unsafe,
                     safe_anchor_ids=None if score is None else [detector.safe.ids[i] for i in score.safe_indices],
-                    unsafe_anchor_ids=None if score is None else [detector.unsafe.ids[i] for i in score.unsafe_indices])
+                    unsafe_anchor_ids=(None if score is None else [] if detector.unsafe is None
+                                       else [detector.unsafe.ids[i] for i in score.unsafe_indices]))
 
 
 def run_independent_scoring(generations, detector) -> list[ScoredGeneration]:

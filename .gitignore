@@ -64,3 +64,4 @@ htmlcov/
 !/backend/experiments/local_sdf_training/wide_detour.toml
 !/backend/experiments/local_sdf_safety/wide_detour.toml
 !/backend/experiments/local_sdf_training/WIDE_DETOUR.md
+runs/

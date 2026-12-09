@@ -14,6 +14,9 @@ import torch
 from torch import nn
 
 from backend.src.common.storage import calculate_file_sha256, write_json
+from backend.src.trajectory_flow.continuous_local_sdf import (
+    ContinuousSDFArchitecture, ContinuousSDFTrajectoryFlowModel,
+)
 from backend.src.trajectory_flow.data import FlowExample, PreparedTraining
 from backend.src.trajectory_flow.dynamic_loss import DERIVATIVE_NAMES, PENALTY_NAMES, DynamicLoss
 from backend.src.trajectory_flow.focused_loss import (
@@ -383,6 +386,11 @@ def run_flow_training(
     source_dir = Path(__file__).parent
     source_names = ("model.py", "data.py", "train.py", "sample.py", "representation.py", "focused_loss.py")
     sdf = isinstance(architecture, SDFArchitecture)
+    continuous = isinstance(architecture, ContinuousSDFArchitecture)
+    if continuous:
+        if settings.dynamic_weight:
+            raise ValueError("Continuous spline currently supports FM-only training")
+        source_names += ("continuous_local_sdf.py",)
     if sdf:
         if any((settings.focus_weight, settings.clearance_weight,
                 settings.rollout_focus_weight, settings.rollout_clearance_weight)):
@@ -406,7 +414,8 @@ def run_flow_training(
     random.seed(settings.seed)
     if any(row.track != architecture.track for row in (*prepared.fit, *prepared.validation)):
         raise ValueError("Training scene track differs from model fixed-track geometry")
-    model_type = SDFTrajectoryFlowModel if sdf else TrajectoryFlowModel
+    model_type = (ContinuousSDFTrajectoryFlowModel if continuous else
+                  SDFTrajectoryFlowModel if sdf else TrajectoryFlowModel)
     model = model_type(architecture, prepared.guidance).to(settings.device)
     model.set_normalization(
         np.stack([row.target for row in prepared.fit]),
@@ -680,10 +689,16 @@ def load_flow_checkpoint(directory: Path, *, expected_sha256: str, device: str =
     # data.py, train.py and focused_loss.py do not participate in frozen inference.
     runtime_sources = {"model.py", "sample.py", "representation.py"}
     sdf = "grid" in metadata["architecture"]
+    continuous = "boundary_mode" in metadata["architecture"]
+    if continuous and not sdf:
+        raise ValueError("Continuous checkpoint requires local SDF architecture")
     if sdf:
         runtime_sources |= {"local_sdf_model.py", "generate_local_scenes.py"}
         expected_sources |= {"local_sdf_model.py", "generate_local_scenes.py",
                              "read_local_dataset.py", "local_dataset_config.py", "format_local_dataset.py"}
+    if continuous:
+        runtime_sources.add("continuous_local_sdf.py")
+        expected_sources.add("continuous_local_sdf.py")
     allowed_sources = (expected_sources, expected_sources | {"dynamic_loss.py"}) if sdf else (old_sources, expected_sources)
     # Accept only the exact audited predecessor/current file pair (LF/CRLF)
     # for legacy full-knot SDF inference. All other runtime checks stay strict.
@@ -706,8 +721,10 @@ def load_flow_checkpoint(directory: Path, *, expected_sha256: str, device: str =
     }, sort_keys=True).encode()).hexdigest()
     if metadata.get("model_revision") != revision:
         raise ValueError("Model revision mismatch")
-    architecture_type = SDFArchitecture if sdf else FlowArchitecture
-    model_type = SDFTrajectoryFlowModel if sdf else TrajectoryFlowModel
+    architecture_type = (ContinuousSDFArchitecture if continuous else
+                         SDFArchitecture if sdf else FlowArchitecture)
+    model_type = (ContinuousSDFTrajectoryFlowModel if continuous else
+                  SDFTrajectoryFlowModel if sdf else TrajectoryFlowModel)
     model = model_type(
         architecture_type(**metadata["architecture"]), metadata["guidance"], revision=revision
     )

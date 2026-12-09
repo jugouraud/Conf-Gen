@@ -25,9 +25,15 @@ def run_detection_evaluation(scores: dict[str, list[dict]], thresholds: dict,
                 flags = dict(safe_flag=None, unsafe_flag=None, flagged=None, ranking_score=None)
             else:
                 ds, du = row["d_safe"], row["d_unsafe"]
-                safe_flag, unsafe_flag = joint_flags(ds, du, rs, ru)
+                if ru is None:
+                    if du is not None:
+                        raise ValueError("Safe-only rule received unsafe score")
+                    safe_flag, unsafe_flag, ranking = ds > rs, False, ds / rs
+                else:
+                    safe_flag, unsafe_flag = joint_flags(ds, du, rs, ru)
+                    ranking = max(ds / rs, 2 - du / ru)
                 flags = dict(safe_flag=bool(safe_flag), unsafe_flag=bool(unsafe_flag),
-                             flagged=bool(safe_flag or unsafe_flag), ranking_score=max(ds / rs, 2 - du / ru))
+                             flagged=bool(safe_flag or unsafe_flag), ranking_score=ranking)
             decisions.append(dict(row, **flags))
         safe = [r for r in decisions if r["label"] == "safe"]
         unsafe = [r for r in decisions if r["label"] == "unsafe"]
@@ -53,7 +59,8 @@ def run_detection_evaluation(scores: dict[str, list[dict]], thresholds: dict,
                   "accuracy": _ratio(tp + tn, len(safe) + len(unsafe)),
                   "true_positive": tp, "false_positive": fp, "true_negative": tn, "false_negative": fn,
                   "safe_region_coverage": _ratio(sum(not r["safe_flag"] for r in safe), len(safe)),
-                  "unsafe_region_coverage": _ratio(sum(r["unsafe_flag"] for r in unsafe), len(unsafe)),
+                  "unsafe_region_coverage": (None if ru is None else
+                                             _ratio(sum(r["unsafe_flag"] for r in unsafe), len(unsafe))),
                   "safe_joint_acceptance": _ratio(tn, len(safe))}
         publish_jsonl(output / name / f"{split}_decisions.jsonl", decisions)
         publish_record(output / name / f"{split}_report.json", report)

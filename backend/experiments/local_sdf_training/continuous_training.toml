@@ -1,0 +1,23 @@
+[model]
+width = 256
+depth = 4
+context_width = 128
+knots = 12
+boundary_mode = "continuous"
+
+[training]
+seed = 20261204
+epochs = 100
+batch_size = 32
+learning_rate = 0.0005
+weight_decay = 0.0001
+grad_clip = 1.0
+dynamic_weight = 0.0
+unconditional_probability = 0.15
+patience = 20
+threads = 2
+device = "cpu"
+focus_weight = 0.0
+clearance_weight = 0.0
+rollout_focus_weight = 0.0
+rollout_clearance_weight = 0.0

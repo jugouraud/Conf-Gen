@@ -10,6 +10,7 @@ from threadpoolctl import threadpool_limits
 from backend.experiments.local_sdf_safety.safety_dataset_config import SafetySettings
 from backend.src.common.storage import read_toml_config
 from backend.src.trajectory_flow.dynamic_loss import DynamicLoss
+from backend.src.trajectory_flow.continuous_local_sdf import ContinuousSDFArchitecture
 from backend.src.trajectory_flow.local_sdf_model import SDFArchitecture
 from backend.src.trajectory_flow.read_local_dataset import (
     read_local_metadata,
@@ -26,12 +27,17 @@ def main() -> None:
     parser.add_argument("--resume-from", type=Path)
     args = parser.parse_args()
     cfg = read_toml_config(args.config)
-    if set(cfg) != {"model", "training"} or set(cfg["model"]) - {"width", "depth", "context_width", "knots"}:
+    if set(cfg) != {"model", "training"} or set(cfg["model"]) - {
+            "width", "depth", "context_width", "knots", "boundary_mode"}:
         raise ValueError("Expected model capacity and training settings")
     _, data = read_local_metadata(args.dataset)
-    model_options = {"knots": data.dataset.horizon - 1} | cfg["model"]
-    architecture = SDFArchitecture(horizon=data.dataset.horizon, dt=data.dataset.dt,
-                                   grid=data.grid, **model_options)
+    continuous = "boundary_mode" in cfg["model"]
+    if continuous and data.dataset.experiment_mode != "wide_detour":
+        raise ValueError("Continuous baseline requires aligned wide-detour data")
+    model_options = {"knots": data.dataset.horizon - (3 if continuous else 1)} | cfg["model"]
+    architecture_type = ContinuousSDFArchitecture if continuous else SDFArchitecture
+    architecture = architecture_type(horizon=data.dataset.horizon, dt=data.dataset.dt,
+                                     grid=data.grid, **model_options)
     settings = TrainingSettings(**cfg["training"])
     if any((settings.focus_weight, settings.clearance_weight,
             settings.rollout_focus_weight, settings.rollout_clearance_weight)):

@@ -24,7 +24,7 @@ class IndependentDetector:
     states: np.ndarray
     times: np.ndarray
     safe: ClassBank
-    unsafe: ClassBank
+    unsafe: ClassBank | None
     k: int
 
     def context(self, generation):
@@ -40,8 +40,12 @@ class IndependentDetector:
 
 
 def run_prepare_independent_banks(references, config, model, safety, output: Path, *,
-                                  seed: int, k: int) -> IndependentDetector:
-    groups = {label: [g for g in references if g.report['label'] == label] for label in ('safe', 'unsafe')}
+                                  seed: int, k: int, regime: str = 'obstacle') -> IndependentDetector:
+    if regime not in ('clear', 'obstacle') or any(
+            len(g.scene.circles) != (0 if regime == 'clear' else 1) for g in references):
+        raise ValueError('Reference regime mismatch')
+    labels = ('safe',) if regime == 'clear' else ('safe', 'unsafe')
+    groups = {label: [g for g in references if g.report['label'] == label] for label in labels}
     if (min(map(len, groups.values())) < max(3, k)
             or len({g.scene.geometry_id for g in references}) != len(references)
             or sum(map(len, groups.values())) != len(references)):
@@ -69,4 +73,4 @@ def run_prepare_independent_banks(references, config, model, safety, output: Pat
              **{f'{label}_{key}': np.asarray(getattr(bank, key)) for label, bank in banks.items()
                 for key in ('ids', 'features', 'signatures')})
     model.assert_frozen()
-    return IndependentDetector(model, config, states, times, banks['safe'], banks['unsafe'], k)
+    return IndependentDetector(model, config, states, times, banks['safe'], banks.get('unsafe'), k)
