@@ -13,6 +13,7 @@ htmlcov/
 /.venv/
 /.tools/
 /runs/
+*.zip
 /archive/.cache/
 /archive/.venv/
 /archive/.pytest_cache/
