@@ -2,6 +2,8 @@
 
 Use the current continuous-driving workflow in
 [CONTINUOUS_DRIVING.md](../local_sdf_training/CONTINUOUS_DRIVING.md).
+The contract below describes the straight baseline. For the opt-in curved
+preset and its curvature-aware context schema, see the continuous-driving guide.
 The paired safety, detection and repair CLIs remain historical. No pairing, paired means, LEACE,
 directional correction or MPC is involved here.
 

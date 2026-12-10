@@ -14,7 +14,9 @@ from backend.src.expert.storage import publish_jsonl, publish_record
 from backend.src.trajectory_flow.generate_local_scenes import (
     rasterize_sdf,
     run_local_scene_generation,
+    wide_road_profile,
 )
+from backend.src.trajectory_flow.sample_local_references import nominal_lateral
 
 # Shared late, positive-lateral obstacle stress population. The failed reference
 # run showed substantially more collisions here; all splits still use it unchanged.
@@ -38,17 +40,16 @@ def generation_record(g: Generation) -> dict:
                 **g.report)
 
 
-def anchor_label(g: Generation, safety) -> str | None:
+def anchor_label(g: Generation, safety, *, bend: float = 0.) -> str | None:
     """Selection only: feasible nominal safe, wide safe, or obstacle collision."""
     report = g.report
     if not report['dynamic_feasible'] or g.path is None or g.diagnostics is None:
         return None
     clear = len(g.scene.circles) == 0
     direct_allowed = clear or g.scene.scenario == 'nonblocking'
-    # Measure obstacle detours relative to the endpoint-conditioned nominal
-    # lateral spline, not the ego x-axis (which may not contain the goal).
+    # Measure obstacle detours relative to the road-aware nominal spline.
     u = np.linspace(0., 1., len(g.path))
-    nominal_y = g.scene.goal[1] * (10*u**3 - 15*u**4 + 6*u**5)
+    nominal_y = nominal_lateral(g.scene.goal[1], bend, u)
     if (report['label'] == 'safe' and report['clearance_lower_m'] >= safety.safe_margin
             and (direct_allowed or np.max(np.abs(g.path[:, 1] - nominal_y)) >= safety.minimum_safe_detour_m)):
         return 'safe'
@@ -111,10 +112,14 @@ def run_independent_cohort(config, safety, sampler, output: Path, split: str, *,
             continue
         used_geometries.add(scene.geometry_id)
         # Both visibility states share the same road-relative obstacle law.
+        curvature = 0.
+        road_y = (scene.polygon[:, 1].min() + scene.polygon[:, 1].max()) / 2
+        if config.dataset.curvature != (0., 0.):
+            road_y, _, curvature = wide_road_profile(scene.polygon)
+        bend = .5*curvature*scene.goal[0]**2
         if scenario == 'detour':
-            road_y = (scene.polygon[:, 1].min() + scene.polygon[:, 1].max()) / 2
-            circle = np.array([[scene.goal[0] * scene_rng.uniform(*x_range),
-                                road_y + scene_rng.uniform(*y_range),
+            ox = scene.goal[0] * scene_rng.uniform(*x_range)
+            circle = np.array([[ox, road_y + .5*curvature*ox**2 + scene_rng.uniform(*y_range),
                                 scene_rng.uniform(*r_range)]])
             scene = replace(scene, circles=circle)
         hidden = obstacle_fault and bool(fault_rng.integers(2))
@@ -126,7 +131,7 @@ def run_independent_cohort(config, safety, sampler, output: Path, split: str, *,
                                      int(seed_rng.integers(2**32)), config, safety, sampler, sdf=sdf)
         labels[g.report['label']] += 1
         fault_counts['hidden' if hidden else 'visible'][g.report['label']] += 1
-        label = anchor_label(g, safety) if references else None
+        label = anchor_label(g, safety, bend=bend) if references else None
         keep = not references or (label is not None and selected[label] < count)
         if mixed and references and label == 'safe':
             keep = keep and safe_selected[scenario] < safe_quotas[scenario]

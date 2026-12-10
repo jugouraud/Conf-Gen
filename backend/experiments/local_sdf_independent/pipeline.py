@@ -35,7 +35,7 @@ from backend.experiments.local_sdf_independent.repair_cohort import (
 from backend.experiments.local_sdf_independent.score_cohort import (
     run_independent_scoring,
 )
-from backend.experiments.local_sdf_independent.score_context import CONTEXT_SCALES
+from backend.experiments.local_sdf_independent.score_context import CONTEXT_SCALES, CURVED_CONTEXT_SCALES
 from backend.experiments.local_sdf_safety.safety_dataset_config import SafetySettings
 from backend.src.common.storage import (
     calculate_file_sha256,
@@ -100,6 +100,13 @@ def run_independent_poc(args: argparse.Namespace) -> dict:
         if output == source or output in source.parents or source in output.parents:
             raise ValueError('Output must be separate from the frozen input artifacts')
     nominal, config = read_local_metadata(args.training_dataset)
+    curved = config.dataset.curvature != (0., 0.)
+    scales = CURVED_CONTEXT_SCALES if curved else CONTEXT_SCALES
+    context_names = ['goal_x_m', 'speed_mps', 'road_width_m', 'goal_y_m', 'road_center_y_m']
+    if curved:
+        context_names.append('road_bend_inv_m')
+    if regime == 'obstacle':
+        context_names.extend(['obstacle_x_m', 'obstacle_y_m', 'radius_m'])
     if config.dataset.experiment_mode != 'wide_detour':
         raise ValueError('Use the wide-detour training preset from patch 1')
     rows = read_scene_manifest(args.training_dataset, config)
@@ -147,11 +154,12 @@ def run_independent_poc(args: argparse.Namespace) -> dict:
                 'evaluate_signatures', 'score_anchor_distances', 'calibrate_thresholds',
                 'repair_signatures', 'build_steering_schedules')]
             sources += [f'backend/src/trajectory_flow/{name}.py' for name in (
-                'local_dataset_config', 'generate_local_scenes', 'local_sdf_model', 'read_local_dataset', 'sample', 'train')]
+                'local_dataset_config', 'generate_local_scenes', 'local_sdf_model', 'read_local_dataset',
+                'sample_local_references', 'sample', 'train')]
             sources += ['backend/src/expert/config.py', 'backend/src/expert/storage.py', 'backend/src/common/storage.py']
             sources.append('backend/src/trajectory_flow/continuous_local_sdf.py')
             publish_record(output / 'experiment.json', {
-                'schema': 'local-sdf-independent-poc-v4', 'base_commit': 'ce74ff243737aa6baf4f50c24e65a92c4a3b2767',
+                'schema': 'local-sdf-independent-poc-v5', 'base_commit': '675817c111be30c8792caf9b1e14cc40f575698b',
                 'settings': {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()},
                 'grid_mode': grid_mode, 'k_safe': ks, 'k_unsafe': ku,
                 'configurations': configurations, 'max_reference_quota': max_anchors,
@@ -173,9 +181,8 @@ def run_independent_poc(args: argparse.Namespace) -> dict:
                 'conditioning_fault': {'mode': 'obstacle_omission' if obstacle_fault else 'none',
                                        'probability': .5 if obstacle_fault else 0.,
                                        'physical_scene': 'unchanged; retrieval and validation use real geometry'},
-                'context_features': (['goal_x_m', 'speed_mps', 'road_width_m', 'goal_y_m', 'road_center_y_m'] +
-                                     ([] if regime == 'clear' else ['obstacle_x_m', 'obstacle_y_m', 'radius_m'])),
-                'context_scales': CONTEXT_SCALES[:5 if regime == 'clear' else 8].tolist(),
+                'context_features': context_names,
+                'context_scales': scales[:len(context_names)].tolist(),
                 'score': 'minimum Frobenius / sqrt(J) within each available class context KNN',
                 'split_policy': 'independent RNG streams; all attempted geometry IDs reserved; one draw per geometry',
                 'repair_policy': ('nearest safe signature; minimum signature-accepted constant mixed strength on grid; '

@@ -81,11 +81,12 @@ class DatasetSettings:
         if not self.minimum_path_difference > 0 or self.minimum_progress > self.goal_distance[1]:
             raise ValueError("Invalid diversity/progress constraint")
         if self.experiment_mode == "wide_detour" and (
-                self.curvature != (0., 0.) or self.width_variation != 0
+                self.curvature[1] > 0.03 or self.width_variation != 0
                 or self.heading_offset != 0
                 or self.extra_obstacles != 0 or self.detour_radius_scale != 1
                 or self.candidates_per_side < self.references_per_scene):
-            raise ValueError("Wide-detour mode requires straight roads, zero heading offset and adequate single-obstacle candidates")
+            raise ValueError("Wide-detour mode requires gentle bends (<= 0.03 / m), zero heading offset, "
+                             "constant width and adequate single-obstacle candidates")
         if self.experiment_mode == "wide_detour" and max(self.start_offset, self.goal_offset) > (
                 self.track_width[0] / 2 - 0.25 - self.clearance):
             raise ValueError("Wide-detour endpoint offsets exceed usable road half-width")

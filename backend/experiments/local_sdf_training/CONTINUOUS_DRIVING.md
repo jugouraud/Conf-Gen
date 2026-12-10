@@ -7,9 +7,9 @@ Base: `mpc_integration` 846f836cfc58f22212a28a726d8300f2337644d7.
 The existing wide-detour expert generator already samples positive speed
 0.85–1.10 m/s, validates continuous forward speed >0.10 m/s, and does not
 impose a terminal stop. Keep horizon 32, dt .25 s, vehicle limits and existing per-scenario quotas.
-No nonzero initial steering, curved roads, emergency stopping or online MPC
-is added here: those require a later context/state schema revision. The clear
-bank generator now samples real road-only scenes. There are no phantom circles.
+The original straight preset remains the baseline; the opt-in curved preset
+below adds gentle bends only. Nonzero initial steering, emergency stopping and
+online MPC still require a later revision. Clear scenes have no phantom circles.
 
 The required model uses the same four immutable header slots, now
 [speed_mps, reserved_zero, goal_x_m, goal_y_m], with 24 learned normalized
@@ -99,6 +99,49 @@ unsafe anchors still require actual collision witnesses. Calibration/test
 retain every draw and labels are physical, not scenario-derived. Clear
 remains obstacle-free and safe-only. Fault omission remains independent. Do not compare thresholds from
 different feature schemas or reuse old checkpoints after source changes.
+
+## Opt-in gentle curved road segments
+
+Use the new `curved_endpoints.toml` instead of `flexible_endpoints.toml` in
+the dataset generation command, and fresh `runs/curved-data` and
+`runs/curved-model` paths for generation/training. The historical preset
+is unchanged. Curved mode samples straight/left/right with equal probability
+before feasibility filtering, with bend magnitude .015-.03 inverse metres.
+The road is a local graph y=c(0)+k*x²/2, with constant vertical width;
+it is not a constant-radius arc or a complete circuit. Left/right are
+balanced by the existing mirror augmentation. The start still has zero
+heading and steering; a quintic ramp joins the bend while preserving those
+initial conditions. The model receives curvature through the existing SDF
+and goal, not a new conditioning token. The latent and training architecture
+are unchanged. The circle locations and detour amplitudes are road-relative.
+The exact polygon and continuous bicycle/clearance checks remain authoritative;
+non-blocking is a sampling policy, not a guaranteed physical class on bends.
+
+Train a fresh checkpoint from scratch; substitute the new dataset/model
+paths in both independent POC commands, with fresh outputs and seeds.
+Curved context KNN inserts signed bend k at index 5 (scale .025 inverse m)
+into the straight feature schema, yielding 6 clear / 9 obstacle features.
+Road width and centre are evaluated locally instead of using a global bounding
+box. Straight experiments retain their existing feature dimensions and scales.
+All probes, anchors, cutoffs and evaluation cohorts must be regenerated.
+Historical paired experiments are not supported for curved wide-detour scenes.
+
+Run the geometry/dataset checks before training:
+
+```sh
+uv run pytest tests/unit/test_local_sdf_curved_endpoints.py \
+  tests/unit/test_local_sdf_wide_detour.py \
+  tests/unit/test_local_sdf_independent_cohort.py \
+  tests/unit/test_local_sdf_independent_scoring.py \
+  tests/unit/test_local_sdf_independent_grid.py
+```
+
+Inspect the retained curve mix and physical class yield. To test whether the
+trained model uses road geometry rather than only the goal, compare held-out
+SDFs with different bends but matched feasible endpoints and speed. Report
+errors and clearance by turn direction. These unit tests do not establish
+learned curvature accuracy, anchor yield, safety or closed-loop racing. Nonzero initial steering, variable curvature/S-bends and
+full-track online MPC remain subsequent work.
 
 ## Minimum acceptance strength
 

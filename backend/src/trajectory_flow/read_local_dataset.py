@@ -8,11 +8,13 @@ import numpy as np
 from backend.src.common.storage import calculate_file_sha256
 from backend.src.trajectory_flow.data import FlowExample, PreparedTraining
 from backend.src.trajectory_flow.format_local_dataset import SCHEMA
+from backend.src.trajectory_flow.generate_local_scenes import wide_road_profile
 from backend.src.trajectory_flow.local_dataset_config import SPLITS, LocalDatasetConfig
 from backend.src.trajectory_flow.local_sdf_model import (
     NOMINAL_GUIDANCE,
     make_local_context,
 )
+from backend.src.trajectory_flow.sample_local_references import nominal_lateral
 
 
 def read_local_metadata(root: Path) -> tuple[dict, LocalDatasetConfig]:
@@ -100,9 +102,13 @@ def read_local_scene(root: Path, row: dict, config: LocalDatasetConfig) -> dict[
             or not np.isin(result["deviation_side"], [-1, 0, 1]).all()):
         raise ValueError("Scene does not satisfy nominal target contract")
     if config.dataset.experiment_mode == "wide_detour":
-        # At u=0.5 the endpoint transition is half the goal y and the
-        # deviation basis equals one, independently of the physical node grid.
-        amplitude = result["coefficients"][:, 1] @ (0.5 ** np.arange(8)) - 0.5 * result["goal"][1]
+        # The deviation basis equals one at u=0.5, including on curved roads.
+        bend = 0.
+        if config.dataset.curvature != (0., 0.):
+            _, _, curvature = wide_road_profile(result["polygon"])
+            bend = .5*curvature*result["goal"][0]**2
+        baseline = nominal_lateral(result["goal"][1], bend, .5)
+        amplitude = result["coefficients"][:, 1] @ (0.5 ** np.arange(8)) - baseline
         low, high = config.dataset.lateral_deviation
         if row["scenario"] in ("clear", "nonblocking"):
             valid = (len(result["circles"]) == int(row["scenario"] == "nonblocking")

@@ -85,6 +85,27 @@ class LocalScene:
     preferred_side: int  # sampling metadata, never model conditioning
 
 
+def wide_road_profile(polygon: np.ndarray) -> tuple[float, float, float]:
+    """Wide-detour polygon -> (centre y at x=0, vertical width, signed bend coefficient).
+
+    The generated edges have 65 paired x nodes, including after reflection.
+    Zero ego heading offset makes the centreline c(x) = c(0) + k*x**2/2.
+    """
+    if polygon.shape != (130, 2):
+        raise ValueError("Expected generated wide-detour road polygon")
+    lower, upper = polygon[:65], polygon[65:][::-1]
+    if not np.allclose(lower[:, 0], upper[:, 0], rtol=0, atol=1e-8):
+        raise ValueError("Wide-detour edges must share longitudinal coordinates")
+    center = (lower + upper) / 2
+    dx = (center[-1, 0] - center[0, 0]) / 2
+    curvature = float((center[-1, 1] - 2*center[32, 1] + center[0, 1]) / dx**2)
+    if abs(curvature) < 1e-12:
+        curvature = 0.
+    offset = float(center[0, 1] - .5*curvature*center[0, 0]**2)
+    width = float(abs(upper[0, 1] - lower[0, 1]))
+    return offset, width, curvature
+
+
 def signed_track_distance(points: np.ndarray, polygon: np.ndarray) -> np.ndarray:
     """Exact signed Euclidean distance to a simple polygon; positive inside."""
     original = np.asarray(points, dtype=float)
@@ -135,10 +156,11 @@ def run_local_scene_generation(rng: np.random.Generator, scenario: str, settings
         raise ValueError("Unknown scenario or sampling side")
     wide = settings.experiment_mode == "wide_detour"
     length = rng.uniform(*settings.goal_distance)
-    # A clear scene is the straight-line control case. Curved roads remain
-    # available for obstacle-bearing scenarios, where the geometry can require
-    # a non-straight nominal reference.
-    curvature = 0.0 if scenario == "clear" else rng.uniform(*settings.curvature)
+    # The opt-in wide-detour preset includes curved clear roads as well.
+    # Retain the RNG stream of historical straight clear scenes.
+    curved_clear = wide and settings.curvature != (0., 0.)
+    curvature = (rng.uniform(*settings.curvature)
+                 if scenario != "clear" or curved_clear else 0.)
     # An explicit straight/left/right mixture, with random curvature magnitude.
     turn = int(rng.integers(-1, 2))
     curvature = turn * abs(curvature)
@@ -172,17 +194,18 @@ def run_local_scene_generation(rng: np.random.Generator, scenario: str, settings
 
     circles = []
     if wide and scenario == "nonblocking":
-        # The quintic endpoint transition stays between the two endpoint y values.
-        # Keep the whole circle outside that corridor, including footprint and margin.
+        # Place the circle outside the road-relative endpoint corridor.
+        # Curved targets still require the existing continuous clearance check.
         radius = rng.uniform(*settings.obstacle_radius)
         inner = max(side * start_y, side * goal_offset) + radius + 0.25 + settings.clearance + 0.15
         outer = width / 2 - radius
-        circles.append((length * rng.uniform(0.38, 0.62), side * rng.uniform(inner, outer), radius))
+        ox = length * rng.uniform(0.38, 0.62)
+        circles.append((ox, .5*curvature*ox**2 + side*rng.uniform(inner, outer), radius))
     elif wide and scenario == "detour":
-        # Slight offset makes the intended side observable in the SDF; mirroring
-        # balances left/right without supplying a guidance token to the model.
-        circles.append((length * rng.uniform(0.45, 0.55),
-                        -side * rng.uniform(0.10, 0.25), rng.uniform(*settings.obstacle_radius)))
+        # Slight road-relative offset makes the preferred side observable.
+        ox = length * rng.uniform(0.45, 0.55)
+        circles.append((ox, .5*curvature*ox**2 - side*rng.uniform(0.10, 0.25),
+                        rng.uniform(*settings.obstacle_radius)))
     elif scenario != "clear":
         obstacle_x = length * rng.uniform(0.38, 0.62)
         obstacle_y = 0.5 * curvature * obstacle_x**2

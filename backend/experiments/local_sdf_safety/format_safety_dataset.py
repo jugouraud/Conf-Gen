@@ -73,6 +73,8 @@ def run_safety_dataset_generation(config: LocalDatasetConfig, settings: SafetySe
     before perturbing or sampling the model. The injected sampler is the only
     inference boundary (production CLI uses the checked, frozen model).
     """
+    if config.dataset.experiment_mode == "wide_detour" and config.dataset.curvature != (0., 0.):
+        raise ValueError("Curved wide-detour scenes require the independent experiment")
     if output.exists():
         raise ValueError("Safety dataset output must not exist")
     output.parent.mkdir(parents=True, exist_ok=True)

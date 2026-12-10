@@ -37,7 +37,9 @@ class IndependentDetector:
         return probe_signature(self.model, context, self.states, self.times)
 
     def score(self, generation, signature):
-        return run_context_scoring(context_features(generation.scene), signature, self.safe, self.unsafe,
+        curved = self.config.dataset.curvature != (0., 0.)
+        features = context_features(generation.scene, curved=curved)
+        return run_context_scoring(features, signature, self.safe, self.unsafe,
                                    self.k, k_unsafe=self.k_unsafe)
 
     def subset(self, count: int, references) -> 'IndependentDetector':
@@ -90,7 +92,8 @@ def run_prepare_independent_banks(references, config, model, safety, output: Pat
     banks = {}
     for label, rows in groups.items():
         contexts = tuple(map(context, rows))
-        features = np.stack([context_features(g.scene) for g in rows])
+        curved = config.dataset.curvature != (0., 0.)
+        features = np.stack([context_features(g.scene, curved=curved) for g in rows])
         signatures = np.stack([probe_signature(model, c, states, times) for c in contexts])
         features.setflags(write=False)
         signatures.setflags(write=False)
