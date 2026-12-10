@@ -85,11 +85,16 @@ class LocalScene:
     preferred_side: int  # sampling metadata, never model conditioning
 
 
-def wide_road_profile(polygon: np.ndarray) -> tuple[float, float, float]:
-    """Wide-detour polygon -> (centre y at x=0, vertical width, signed bend coefficient).
+def road_displacement(x, length: float, curvature: float, sweep: float = 0.):
+    """Vertical centreline displacement: k*x²/2 + q*x³/(3*length), metres."""
+    return .5*curvature*x**2 + sweep*x**3/(3*length)
 
-    The generated edges have 65 paired x nodes, including after reflection.
-    Zero ego heading offset makes the centreline c(x) = c(0) + k*x**2/2.
+
+def wide_road_shape(polygon: np.ndarray) -> tuple[float, float, float, float]:
+    """Generated wide-detour road: offset, vertical width, k and q (1/m).
+
+    Zero heading offset and paired x nodes hold also after reflection.
+    The nominal segment ends two metres before the final polygon node.
     """
     if polygon.shape != (130, 2):
         raise ValueError("Expected generated wide-detour road polygon")
@@ -97,12 +102,23 @@ def wide_road_profile(polygon: np.ndarray) -> tuple[float, float, float]:
     if not np.allclose(lower[:, 0], upper[:, 0], rtol=0, atol=1e-8):
         raise ValueError("Wide-detour edges must share longitudinal coordinates")
     center = (lower + upper) / 2
-    dx = (center[-1, 0] - center[0, 0]) / 2
-    curvature = float((center[-1, 1] - 2*center[32, 1] + center[0, 1]) / dx**2)
-    if abs(curvature) < 1e-12:
-        curvature = 0.
-    offset = float(center[0, 1] - .5*curvature*center[0, 0]**2)
+    x = center[:, 0]
+    length = float(x[-1] - 2.)
+    if not np.isfinite(center).all() or length <= 0:
+        raise ValueError("Invalid wide-detour centreline")
+    design = np.column_stack((np.ones_like(x), x**2/2, x**3/(3*length)))
+    offset, curvature, sweep = np.linalg.lstsq(design, center[:, 1], rcond=None)[0]
+    curvature = 0. if abs(curvature) < 1e-12 else float(curvature)
+    sweep = 0. if abs(sweep) < 1e-12 else float(sweep)
     width = float(abs(upper[0, 1] - lower[0, 1]))
+    return float(offset), width, curvature, sweep
+
+
+def wide_road_profile(polygon: np.ndarray) -> tuple[float, float, float]:
+    """Compatibility view for straight/parabolic roads."""
+    offset, width, curvature, sweep = wide_road_shape(polygon)
+    if sweep != 0.:
+        raise ValueError("S-bends require wide_road_shape")
     return offset, width, curvature
 
 
@@ -161,18 +177,22 @@ def run_local_scene_generation(rng: np.random.Generator, scenario: str, settings
     curved_clear = wide and settings.curvature != (0., 0.)
     curvature = (rng.uniform(*settings.curvature)
                  if scenario != "clear" or curved_clear else 0.)
-    # An explicit straight/left/right mixture, with random curvature magnitude.
-    turn = int(rng.integers(-1, 2))
-    curvature = turn * abs(curvature)
+    # Straight, left/right bends and optionally left-right/right-left S-bends.
+    turn = int(rng.integers(-2, 3) if settings.include_s_bends else rng.integers(-1, 2))
+    curvature = int(np.sign(turn)) * abs(curvature)
+    sweep = -curvature if abs(turn) == 2 else 0.
     width = rng.uniform(*settings.track_width)
     taper = rng.uniform(-settings.width_variation, settings.width_variation)
     x = np.linspace(-2.0, length + 2.0, 65)
-    center = 0.5 * curvature * x**2
+    center = road_displacement(x, length, curvature, sweep)
     half = width / 2 + taper * x / (length + 2)
     polygon = np.concatenate((np.column_stack((x, center - half)),
                               np.column_stack((x[::-1], (center + half)[::-1]))))
     # Reflection-invariant intrinsic road identity; no world pose or obstacle IDs.
-    geometry_id = hashlib.sha256(np.asarray([length, abs(curvature), width, taper], dtype="<f8").tobytes()).hexdigest()
+    identity = [length, abs(curvature), width, taper]
+    if sweep != 0.:
+        identity.append(abs(sweep))  # S-bends and parabolas are distinct families.
+    geometry_id = hashlib.sha256(np.asarray(identity, dtype="<f8").tobytes()).hexdigest()
     # Keep the sampled pose inside the road after the configured vehicle
     # footprint and clearance margin (the local-SDF vehicle radius is 0.25 m).
     usable_half_width = max(0.0, width / 2 - 0.25 - settings.clearance)
@@ -183,7 +203,7 @@ def run_local_scene_generation(rng: np.random.Generator, scenario: str, settings
     start = np.array([0., start_y])
     heading = rng.uniform(-settings.heading_offset, settings.heading_offset)
     goal_offset = rng.uniform(-goal_limit, goal_limit) if goal_limit or not wide else 0.
-    goal = np.array([length, 0.5 * curvature * length**2 + goal_offset])
+    goal = np.array([length, road_displacement(length, length, curvature, sweep) + goal_offset])
     # Canonical road -> random absolute pose -> vehicle-centred frame.
     yaw = rng.uniform(-np.pi, np.pi)
     placement = EgoFrame(tuple(rng.uniform(-100, 100, 2)), yaw)
@@ -200,11 +220,11 @@ def run_local_scene_generation(rng: np.random.Generator, scenario: str, settings
         inner = max(side * start_y, side * goal_offset) + radius + 0.25 + settings.clearance + 0.15
         outer = width / 2 - radius
         ox = length * rng.uniform(0.38, 0.62)
-        circles.append((ox, .5*curvature*ox**2 + side*rng.uniform(inner, outer), radius))
+        circles.append((ox, road_displacement(ox, length, curvature, sweep) + side*rng.uniform(inner, outer), radius))
     elif wide and scenario == "detour":
         # Slight road-relative offset makes the preferred side observable.
         ox = length * rng.uniform(0.45, 0.55)
-        circles.append((ox, .5*curvature*ox**2 - side*rng.uniform(0.10, 0.25),
+        circles.append((ox, road_displacement(ox, length, curvature, sweep) - side*rng.uniform(0.10, 0.25),
                         rng.uniform(*settings.obstacle_radius)))
     elif scenario != "clear":
         obstacle_x = length * rng.uniform(0.38, 0.62)

@@ -40,11 +40,15 @@ class DatasetSettings:
     minimum_path_difference: float = 0.15
     experiment_mode: str = "efficient"
     include_nonblocking: bool = False
+    include_s_bends: bool = False
 
     def __post_init__(self) -> None:
         if type(self.include_nonblocking) is not bool or (
                 self.include_nonblocking and self.experiment_mode != "wide_detour"):
             raise ValueError("Non-blocking obstacles require wide-detour geometry")
+        if type(self.include_s_bends) is not bool or (
+                self.include_s_bends and self.experiment_mode != "wide_detour"):
+            raise ValueError("S-bends require curved wide-detour geometry")
         if self.experiment_mode not in ("efficient", "wide_detour"):
             raise ValueError("Unknown local scene/reference policy")
         for name, low, high in (
@@ -80,6 +84,8 @@ class DatasetSettings:
             raise ValueError("Invalid heading or width variation")
         if not self.minimum_path_difference > 0 or self.minimum_progress > self.goal_distance[1]:
             raise ValueError("Invalid diversity/progress constraint")
+        if self.include_s_bends and self.curvature == (0., 0.):
+            raise ValueError("S-bends require a positive bend range")
         if self.experiment_mode == "wide_detour" and (
                 self.curvature[1] > 0.03 or self.width_variation != 0
                 or self.heading_offset != 0

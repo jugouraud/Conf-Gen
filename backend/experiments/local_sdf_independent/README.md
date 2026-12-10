@@ -54,9 +54,15 @@ uv run python -m backend.experiments.local_sdf_independent.pipeline \
 ```
 
 Scalar and grid forms of the same axis are mutually exclusive. Any grid flag
-activates the Cartesian product (at most 64 configurations); omitted axes use
-scalar values/defaults. All quotas must accommodate both K values. Clear mode
-allows safe alpha and anchor grids only, without an unsafe K override.
+activates the Cartesian product (at most 64 settings per context mode and 128
+in total); omitted axes use scalar defaults. All quotas must accommodate both K
+values. Clear mode allows safe alpha, anchor and context grids only.
+Use `--context handcrafted` (default), `--context sdf`, or
+`--context-grid handcrafted sdf` to compare representations on shared draws.
+SDF mode uses goal x/y (1 m scales), initial speed (.25 m/s scale), and the
+full physical ego-frame SDF (RMS / 1 m); initial position, heading and steering
+are fixed. Both representations retain the physical scene information even
+under obstacle omission, while probe signatures use the observed model SDF.
 
 Grid mode generates the largest reference bank once, uses nested first-eligible
 subsets with the existing safe scenario quotas, and freezes one common probe
@@ -67,6 +73,10 @@ configuration runs the original minimum-strength repair once per flagged draw.
 The root `comparison.json` lists settings and metrics per configuration;
 `a<N>_s<alpha>_u<unsafe-alpha>/` contains that configuration's calibration,
 decisions, repairs and exact IDs into the shared root `reference_bank.npz`.
+Multi-mode grids append `_ctx-<mode>` to the directory name. The first mode's
+features are in the root bank; alternate `context_features_<mode>.npz` files
+contain only features and aligned IDs, not duplicated signatures. Mode and
+feature-bank path are recorded per run. Thresholds are distinct by mode.
 A failed configuration fails the overall run; no silent cutoff relaxation.
 Grid results are development evidence, not final held-out performance: choose
 settings externally and validate a single frozen configuration on a fresh seed.

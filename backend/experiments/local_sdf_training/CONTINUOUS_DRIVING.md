@@ -140,8 +140,68 @@ Inspect the retained curve mix and physical class yield. To test whether the
 trained model uses road geometry rather than only the goal, compare held-out
 SDFs with different bends but matched feasible endpoints and speed. Report
 errors and clearance by turn direction. These unit tests do not establish
-learned curvature accuracy, anchor yield, safety or closed-loop racing. Nonzero initial steering, variable curvature/S-bends and
-full-track online MPC remain subsequent work.
+learned curvature accuracy, anchor yield, safety or closed-loop racing.
+
+## Opt-in variable curvature / S-bends
+
+Use `variable_curvature.toml` for a fresh dataset and train the existing
+continuous architecture from scratch. The old presets are unchanged. Before
+feasibility filtering, the five equiprobable road types are straight, left,
+right, left-right and right-left. The new graph is
+`c(x)=c(0)+k*x^2/2+q*x^3/(3*L)` with `q=0` for old shapes and `q=-k`
+for S-bends, so its second derivative changes sign at `L/2`. The magnitude
+of k is unchanged (.015-.03 / m); true geometric curvature is
+`c''/(1+c'^2)^(3/2)`. The physical polygon and existing validator remain
+responsible for actual clearance. The reference basis adds the cubic term
+and retains initial zero heading/steering, endpoint XY and coefficient shape.
+The polygon supplies both coefficients; no new model token or latent dimension.
+The handcrafted KNN vector adds q at index 6 (scale .025 / m); clear/obstacle
+dimensions are 7/10. The alternative `--context sdf` uses only goal x/y,
+initial speed and the complete physical ego-frame SDF (start position,
+heading and steering are fixed at zero). Flatten in row-major order and use
+scaled Euclidean distance: goal scales 1 m, speed .25 m/s, raster RMS / 1 m.
+The 49 x 65 grid gives 3188 features. These scales are fixed engineering choices.
+Both modes retrieve using the physical scene, including omitted obstacles;
+model signatures/anchor contexts still use the observed (possibly faulted)
+SDF. The comparison isolates the representation, not information access.
+
+Run the existing geometry/dataset and independent checks above plus
+`uv run pytest tests/unit/test_local_sdf_independent_sdf_context.py`.
+For the first comparison, freeze the previous development choice and vary
+only the retrieval representation, e.g.:
+
+```sh
+uv run python -m backend.experiments.local_sdf_training.generate_dataset \
+  --config backend/experiments/local_sdf_training/variable_curvature.toml \
+  --output runs/variable-data
+uv run python -m backend.experiments.local_sdf_training.train_model \
+  --dataset runs/variable-data \
+  --config backend/experiments/local_sdf_training/continuous_training.toml \
+  --output runs/variable-model
+uv run python -m backend.experiments.local_sdf_independent.pipeline \
+  --training-dataset runs/variable-data --checkpoint runs/variable-model \
+  --sha256 "$SHA" --output runs/variable-obstacle \
+  --obstacle-fault --context-grid handcrafted sdf --anchors 150 --k-safe 10 --k-unsafe 1 \
+  --alpha .075 --unsafe-alpha .90 --reference-budget 3000 \
+  --calibration 500 --test 500 --seed 20261221
+```
+
+Set SHA from the trusted completed training receipt. Use `--context handcrafted`
+(default) or `--context sdf` for a single mode; `--context-grid handcrafted sdf`
+crosses both with the existing anchor/alpha axes (64 combinations per mode,
+128 total). All modes use one reference cohort, nested IDs, common probes and
+calibration/test draws; thresholds are frozen separately before any test draw.
+The root reference_bank.npz stores the first mode, shared probes/signatures;
+context_features_<mode>.npz stores only alternate feature matrices and IDs.
+Each grid directory records its mode and exact feature/reference artifacts.
+`comparison.json` names the mode for every run. Grid settings are development
+choices, not independently validated. Run clear separately
+and inspect all five road types, including infeasible/unresolved outputs,
+collision rates before/after repair, false positives and safe regressions.
+Do not tune the final test cohort; a fresh frozen run is required after any
+change. The obstacle-omission results are synthetic, not natural failure
+rates or repaired-output conformal coverage. Nonzero initial steering,
+more general road shapes and full-track online MPC remain subsequent work.
 
 ## Minimum acceptance strength
 

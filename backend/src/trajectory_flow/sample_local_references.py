@@ -5,27 +5,27 @@ from collections import Counter
 import numpy as np
 from numpy.polynomial import Polynomial
 
-from backend.src.trajectory_flow.generate_local_scenes import Grid, LocalScene, wide_road_profile
+from backend.src.trajectory_flow.generate_local_scenes import Grid, LocalScene, wide_road_shape
 from backend.src.trajectory_flow.validate_local_reference import (
     run_reference_validation,
 )
 
 
 def nominal_lateral(goal_y: float, bend: float,
-                    u: float | np.ndarray | Polynomial) -> float | np.ndarray | Polynomial:
-    """Endpoint-anchored bend; supports normalized nodes and Polynomial inputs.
+                    u: float | np.ndarray | Polynomial, *,
+                    cubic: float = 0.) -> float | np.ndarray | Polynomial:
+    """Endpoint-anchored bend and cubic displacements (metres).
 
-    Bend is the road centre displacement k*goal_x**2/2 in metres. The
-    ramped quadratic has zero initial first and second derivatives.
+    Both the ramped quadratic and cubic have zero initial first and second derivatives.
     """
     smooth = 10*u**3 - 15*u**4 + 6*u**5
     ramp = 3*u**3 - 3*u**4 + u**5
-    return (goal_y - bend)*smooth + bend*ramp
+    return (goal_y - bend - cubic)*smooth + bend*ramp + cubic*u**3
 
 
 def build_reference_spline(scene: LocalScene, duration: float, amplitude: float,
                            speed_shape: float, skew: float, *,
-                           bend: float = 0.) -> tuple[Polynomial, Polynomial]:
+                           bend: float = 0., cubic: float = 0.) -> tuple[Polynomial, Polynomial]:
     """Exact initial velocity/zero steering and final goal, in physical seconds.
 
     A quintic lateral baseline plus a smooth interior deviation; the latter
@@ -35,7 +35,7 @@ def build_reference_spline(scene: LocalScene, duration: float, amplitude: float,
     u = Polynomial([0., 1.])
     x = scene.speed * duration * u + (scene.goal[0] - scene.speed * duration) * u**2
     x += speed_shape * 16 * u**2 * (1-u)**2
-    y = nominal_lateral(scene.goal[1], bend, u)
+    y = nominal_lateral(scene.goal[1], bend, u, cubic=cubic)
     y += amplitude * 64*u**3*(1-u)**3 * (1 + skew*(2*u-1))
     return x, y
 
@@ -51,13 +51,14 @@ def run_local_reference_sampling(scene: LocalScene, rng: np.random.Generator,
     accepted, rejected = [], Counter()
     duration = settings.horizon * settings.dt
     quota = settings.references_per_scene
-    bend = 0.
+    bend = cubic = 0.
     if settings.experiment_mode == "wide_detour" and settings.curvature != (0., 0.):
-        _, _, curvature = wide_road_profile(scene.polygon)
+        _, _, curvature, sweep = wide_road_shape(scene.polygon)
         bend = .5*curvature*scene.goal[0]**2
+        cubic = sweep*scene.goal[0]**2/3
 
     def candidate(amplitude: float, speed_shape: float, skew: float) -> dict | None:
-        path = build_reference_spline(scene, duration, amplitude, speed_shape, skew, bend=bend)
+        path = build_reference_spline(scene, duration, amplitude, speed_shape, skew, bend=bend, cubic=cubic)
         info, states = run_reference_validation(scene, path, settings, vehicle, grid=grid)
         if states is None:
             rejected[info["reason"]] += 1

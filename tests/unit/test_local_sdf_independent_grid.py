@@ -17,15 +17,16 @@ def settings(**overrides):
 
 
 def test_grid_cartesian_and_legacy_fallback():
-    assert configuration_grid(settings()) == (False, 5, 5, [(50, .05, .5)])
+    assert configuration_grid(settings()) == (False, 5, 5, [(50, .05, .5, 'handcrafted')])
     grid, ks, ku, configs = configuration_grid(settings(anchors_grid=[30, 50], alpha_grid=[.05, .1],
                                                         k_safe=10, k_unsafe=1))
     assert (grid, ks, ku) == (True, 10, 1)
-    assert configs == [(30, .05, .5), (30, .1, .5), (50, .05, .5), (50, .1, .5)]
+    assert configs == [(n, a, .5, 'handcrafted') for n in (30, 50) for a in (.05, .1)]
     assert configuration_grid(settings(regime='clear', k_safe=3))[:3] == (False, 3, None)
 
 
-@pytest.mark.parametrize('overrides', [dict(anchors_grid=[3, 50], k_safe=10), dict(alpha_grid=[.05, .05]),
+@pytest.mark.parametrize('overrides', [dict(context_grid=[]), dict(context_grid=['sdf', 'sdf']),
+                                      dict(context='unknown'), dict(anchors_grid=[3, 50], k_safe=10), dict(alpha_grid=[.05, .05]),
                                       dict(unsafe_alpha_grid=[float('nan')]), dict(anchors_grid=list(range(5, 70))),
                                       dict(regime='clear', k_unsafe=1), dict(regime='clear', unsafe_alpha_grid=[.5])])
 def test_grid_rejects_invalid_axes(overrides):
@@ -33,10 +34,25 @@ def test_grid_rejects_invalid_axes(overrides):
         configuration_grid(settings(**overrides))
 
 
-def test_scalar_and_grid_flags_are_exclusive(tmp_path):
+def test_context_mode_grid_crosses_all_axes_and_preserves_legacy_default():
+    grid, ks, ku, configs = configuration_grid(settings(context_grid=['handcrafted', 'sdf'],
+                                                        anchors_grid=[100, 150, 200],
+                                                        alpha_grid=[.05, .075, .1, .15],
+                                                        unsafe_alpha_grid=[.05, .2, .5, .9]))
+    assert grid and (ks, ku) == (5, 5) and len(configs) == 96
+    assert len(set(configs)) == 96
+    assert configs[:2] == [(100, .05, .05, 'handcrafted'), (100, .05, .05, 'sdf')]
+    assert configuration_grid(settings(context='sdf'))[-1] == [(50, .05, .5, 'sdf')]
+    assert configuration_grid(settings(regime='clear', context_grid=['handcrafted', 'sdf']))[-1] == [
+        (50, .05, .5, 'handcrafted'), (50, .05, .5, 'sdf')]
+
+
+@pytest.mark.parametrize('flags', [['--anchors', '30', '--anchors-grid', '50'],
+                                   ['--context', 'sdf', '--context-grid', 'handcrafted']])
+def test_scalar_and_grid_flags_are_exclusive(tmp_path, flags):
     with pytest.raises(SystemExit) as error:
         main(['--training-dataset', str(tmp_path / 'data'), '--checkpoint', str(tmp_path / 'model'),
-              '--output', str(tmp_path / 'out'), '--sha256', 'unused', '--anchors', '30', '--anchors-grid', '50'])
+              '--output', str(tmp_path / 'out'), '--sha256', 'unused', *flags])
     assert error.value.code == 2 and not list(tmp_path.iterdir())
 
 

@@ -5,6 +5,7 @@ from pathlib import Path
 import numpy as np
 
 from backend.experiments.local_sdf_detection.prepare_detection import probe_signature
+from backend.experiments.local_sdf_independent.score_context import score_fixed_neighbors
 from backend.experiments.local_sdf_repair.evaluate_repair import summarize
 from backend.experiments.local_sdf_repair.repair_field import (
     Correction,
@@ -38,9 +39,10 @@ def _repair(scored, detector, rules, safety, intervals):
     target = detector.safe.signatures[index]
     correction = Correction('mixed', (index,), (1.,), (detector.safe.contexts[index],), (), target)
     result['anchor_ids'] = [detector.safe.ids[index]]
-    # Context KNN is independent of the signature, hence unchanged by steering.
+    # Context KNN is independent of steering. Reuse the original selected IDs.
     def score(value):
-        local = detector.score(g, value)
+        local = score_fixed_neighbors(value, detector.safe, detector.unsafe,
+                                      selection.safe_indices, selection.unsafe_indices)
         return local.safe, local.unsafe
 
     schedules = schedule_grid(intervals, 'constant', detector.times)

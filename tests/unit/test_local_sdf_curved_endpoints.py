@@ -17,6 +17,7 @@ from backend.src.trajectory_flow.generate_local_scenes import (
     rasterize_sdf,
     run_local_scene_generation,
     wide_road_profile,
+    wide_road_shape,
 )
 from backend.src.trajectory_flow.local_dataset_config import LocalDatasetConfig
 from backend.src.trajectory_flow.read_local_dataset import read_local_metadata, read_local_scene, read_scene_manifest
@@ -72,8 +73,10 @@ def test_curved_reference_keeps_initial_state_and_separates_detour():
     assert nominal_lateral(scene.goal[1], bend, .5) != pytest.approx(.5*scene.goal[1])
 
 
-def test_curved_dataset_roundtrip(tmp_path):
+@pytest.mark.parametrize('variable', [False, True])
+def test_curved_dataset_roundtrip(tmp_path, variable):
     cfg = config()
+    cfg = replace(cfg, dataset=replace(cfg.dataset, include_s_bends=variable))
     cfg = replace(cfg, dataset=replace(cfg.dataset, train_groups_per_scenario=2,
                                        validation_groups_per_scenario=2, test_groups_per_scenario=2))
     root = tmp_path / 'curves'
@@ -85,7 +88,7 @@ def test_curved_dataset_roundtrip(tmp_path):
     for row in rows:
         data = read_local_scene(root, row, frozen)
         if row['scenario'] == 'clear':
-            bends.append(wide_road_profile(data['polygon'])[2])
+            bends.append(wide_road_shape(data['polygon'])[2])
         assert np.min(data['clearance']) >= cfg.dataset.clearance
     assert min(bends) < 0 < max(bends)
     with pytest.raises(ValueError, match='gentle bends'):
@@ -109,3 +112,62 @@ def test_curved_knn_uses_signed_bend_and_accepts_matching_schema(scenario):
     assert result.safe_indices == (1,) and result.safe == 2.
     with pytest.raises(ValueError, match='bank or context K'):
         run_context_scoring(context_features(scene), np.zeros((1, 1)), bank, unsafe, 1)
+
+
+@pytest.mark.parametrize('scenario', ['clear', 'detour', 'nonblocking'])
+def test_variable_road_has_five_shapes_and_road_relative_geometry(scenario):
+    cfg = config()
+    settings = replace(cfg.dataset, include_s_bends=True)
+    rng = np.random.default_rng(19)
+    types = set()
+    for _ in range(60):
+        scene = run_local_scene_generation(rng, scenario, settings, 1)
+        offset, width, k, q = wide_road_shape(scene.polygon)
+        length = scene.goal[0]
+        types.add((np.sign(k), np.sign(q)))
+        assert q == pytest.approx(0. if q == 0. else -k, abs=1e-9)
+        x = scene.polygon[:65, 0]
+        center = (scene.polygon[:65, 1] + scene.polygon[65:, 1][::-1])/2
+        np.testing.assert_allclose(center, offset + k*x*x/2 + q*x**3/(3*length), atol=1e-9)
+        assert abs(scene.goal[1] - offset - k*length**2/2 - q*length**2/3) <= .5 + 1e-9
+        if q:
+            assert k*(k+2*q) < 0
+            mirrored = scene.polygon * [1, -1]
+            np.testing.assert_allclose(wide_road_shape(mirrored), [-offset, width, -k, -q], atol=1e-9)
+            with pytest.raises(ValueError, match='S-bends'):
+                wide_road_profile(scene.polygon)
+        if len(scene.circles):
+            ox, oy, radius = scene.circles[0]
+            lateral = oy-offset-k*ox**2/2-q*ox**3/(3*length)
+            if scenario == 'detour':
+                assert -.25 - 1e-9 <= lateral <= -.10 + 1e-9
+            else:
+                assert radius+.25+.35+.15-.5-1e-9 <= lateral <= width/2-radius+1e-9
+    assert types == {(0., 0.), (-1., 0.), (1., 0.), (-1., 1.), (1., -1.)}
+
+
+def test_s_bend_reference_and_context_separate_same_endpoints():
+    cfg = config()
+    settings = replace(cfg.dataset, include_s_bends=True)
+    rng = np.random.default_rng(4)
+    scene = next(s for s in (run_local_scene_generation(rng, 'clear', settings, 1)
+                             for _ in range(60)) if wide_road_shape(s.polygon)[3])
+    _, _, k, q = wide_road_shape(scene.polygon)
+    length = scene.goal[0]
+    bend, cubic = .5*k*length**2, q*length**2/3
+    x, y = build_reference_spline(scene, 8., 1.5, 0., 0., bend=bend, cubic=cubic)
+    np.testing.assert_allclose([x(0), y(0), x.deriv()(0)/8, y.deriv()(0), y.deriv(2)(0)],
+                               [0., 0., scene.speed, 0., 0.], atol=1e-9)
+    np.testing.assert_allclose([x(1), y(1)], scene.goal, atol=1e-9)
+    assert y(.5)-nominal_lateral(scene.goal[1], bend, .5, cubic=cubic) == pytest.approx(1.5)
+    assert nominal_lateral(scene.goal[1], bend, .5, cubic=cubic) != pytest.approx(
+        nominal_lateral(scene.goal[1], bend, .5))
+    query = context_features(scene, variable=True)
+    assert query.shape == (7,) and query[6] == pytest.approx(q)
+    alternative = query.copy()
+    alternative[6] = 0.
+    bank = ClassBank(('other', 'match'), (None, None), np.stack([alternative, query]),
+                     np.array([[[0.]], [[2.]]]))
+    assert run_context_scoring(query, np.zeros((1, 1)), bank, None, 1).safe_indices == (1,)
+    with pytest.raises(ValueError, match='S-bends'):
+        replace(settings, curvature=(0., 0.))

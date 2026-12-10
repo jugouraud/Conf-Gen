@@ -8,7 +8,7 @@ import numpy as np
 from backend.src.common.storage import calculate_file_sha256
 from backend.src.trajectory_flow.data import FlowExample, PreparedTraining
 from backend.src.trajectory_flow.format_local_dataset import SCHEMA
-from backend.src.trajectory_flow.generate_local_scenes import wide_road_profile
+from backend.src.trajectory_flow.generate_local_scenes import wide_road_shape
 from backend.src.trajectory_flow.local_dataset_config import SPLITS, LocalDatasetConfig
 from backend.src.trajectory_flow.local_sdf_model import (
     NOMINAL_GUIDANCE,
@@ -103,11 +103,12 @@ def read_local_scene(root: Path, row: dict, config: LocalDatasetConfig) -> dict[
         raise ValueError("Scene does not satisfy nominal target contract")
     if config.dataset.experiment_mode == "wide_detour":
         # The deviation basis equals one at u=0.5, including on curved roads.
-        bend = 0.
+        bend = cubic = 0.
         if config.dataset.curvature != (0., 0.):
-            _, _, curvature = wide_road_profile(result["polygon"])
+            _, _, curvature, sweep = wide_road_shape(result["polygon"])
             bend = .5*curvature*result["goal"][0]**2
-        baseline = nominal_lateral(result["goal"][1], bend, .5)
+            cubic = sweep*result["goal"][0]**2/3
+        baseline = nominal_lateral(result["goal"][1], bend, .5, cubic=cubic)
         amplitude = result["coefficients"][:, 1] @ (0.5 ** np.arange(8)) - baseline
         low, high = config.dataset.lateral_deviation
         if row["scenario"] in ("clear", "nonblocking"):

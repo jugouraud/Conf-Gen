@@ -35,7 +35,14 @@ from backend.experiments.local_sdf_independent.repair_cohort import (
 from backend.experiments.local_sdf_independent.score_cohort import (
     run_independent_scoring,
 )
-from backend.experiments.local_sdf_independent.score_context import CONTEXT_SCALES, CURVED_CONTEXT_SCALES
+from backend.experiments.local_sdf_independent.score_context import (
+    CONTEXT_MODES,
+    CONTEXT_SCALES,
+    CURVED_CONTEXT_SCALES,
+    SDF_SCALE_M,
+    SDF_STATE_SCALES,
+    VARIABLE_CONTEXT_SCALES,
+)
 from backend.experiments.local_sdf_safety.safety_dataset_config import SafetySettings
 from backend.src.common.storage import (
     calculate_file_sha256,
@@ -61,7 +68,11 @@ def configuration_grid(args: argparse.Namespace) -> tuple:
     """Resolve legacy scalar flags or explicit Cartesian development axes."""
     axes = [(getattr(args, name+'_grid', None), getattr(args, name))
             for name in ('anchors', 'alpha', 'unsafe_alpha')]
-    grid_mode = any(values is not None for values, _ in axes)
+    context_grid = getattr(args, 'context_grid', None)
+    modes = tuple(context_grid) if context_grid is not None else (getattr(args, 'context', 'handcrafted'),)
+    grid_mode = context_grid is not None or any(values is not None for values, _ in axes)
+    if not modes or len(set(modes)) != len(modes) or any(mode not in CONTEXT_MODES for mode in modes):
+        raise ValueError('Invalid context grid')
     anchors, alphas, unsafe_alphas = [tuple(values) if values is not None else (scalar,)
                                       for values, scalar in axes]
     regime = getattr(args, 'regime', 'obstacle')
@@ -78,14 +89,15 @@ def configuration_grid(args: argparse.Namespace) -> tuple:
             or any(not 3 <= n <= 1000 or not 1 <= ks <= n or (ku is not None and not 1 <= ku <= n)
                    or not 2*n <= args.reference_budget <= 10000 for n in anchors)
             or any(not 0 < a < 1 for a in (*alphas, *unsafe_alphas))):
-        raise ValueError('Invalid POC grid sizes, K, alpha or budget (maximum 64 configurations)')
-    return grid_mode, ks, ku, list(product(anchors, alphas, unsafe_alphas))
+        raise ValueError('Invalid POC grid sizes, K, alpha or budget (maximum 64 configurations per context mode)')
+    return grid_mode, ks, ku, list(product(anchors, alphas, unsafe_alphas, modes))
 
 
 def run_independent_poc(args: argparse.Namespace) -> dict:
     """Freeze all calibrations before the common held-out draws; no test-driven selection."""
     grid_mode, ks, ku, configurations = configuration_grid(args)
-    max_anchors = max(n for n, _, _ in configurations)
+    max_anchors = max(n for n, _, _, _ in configurations)
+    modes = tuple(dict.fromkeys(mode for _, _, _, mode in configurations))
     if (not 1 <= args.calibration <= 2000 or not 1 <= args.test <= 2000
             or not 1 <= args.intervals <= 100 or not 1 <= args.threads <= 32
             or not 0 <= args.seed < 2**32):
@@ -101,12 +113,29 @@ def run_independent_poc(args: argparse.Namespace) -> dict:
             raise ValueError('Output must be separate from the frozen input artifacts')
     nominal, config = read_local_metadata(args.training_dataset)
     curved = config.dataset.curvature != (0., 0.)
-    scales = CURVED_CONTEXT_SCALES if curved else CONTEXT_SCALES
+    variable = config.dataset.include_s_bends
+    scales = (VARIABLE_CONTEXT_SCALES if variable else
+              CURVED_CONTEXT_SCALES if curved else CONTEXT_SCALES)
     context_names = ['goal_x_m', 'speed_mps', 'road_width_m', 'goal_y_m', 'road_center_y_m']
     if curved:
         context_names.append('road_bend_inv_m')
+    if variable:
+        context_names.append('road_sweep_inv_m')
     if regime == 'obstacle':
         context_names.extend(['obstacle_x_m', 'obstacle_y_m', 'radius_m'])
+    cells = config.grid.rows * config.grid.cols
+    if 'sdf' in modes and 2*max_anchors*(3+cells) > 8_000_000:
+        raise ValueError('SDF reference feature budget exceeded')
+    feature_schemas = {
+        'handcrafted': {'names': context_names, 'scales': scales[:len(context_names)].tolist(),
+                        'representation': 'physical_units'},
+        'sdf': {'names': ['goal_x_m', 'goal_y_m', 'speed_mps', 'physical_sdf_m'],
+                'state_scales': SDF_STATE_SCALES.tolist(), 'sdf_scale_m': SDF_SCALE_M,
+                'raster_shape': [config.grid.rows, config.grid.cols], 'flatten_order': 'C',
+                'representation': 'normalized_state_and_rms_sdf', 'dimensions': 3+cells},
+    }
+    feature_files = {mode: ('reference_bank.npz' if mode == modes[0] else f'context_features_{mode}.npz')
+                     for mode in modes}
     if config.dataset.experiment_mode != 'wide_detour':
         raise ValueError('Use the wide-detour training preset from patch 1')
     rows = read_scene_manifest(args.training_dataset, config)
@@ -159,7 +188,7 @@ def run_independent_poc(args: argparse.Namespace) -> dict:
             sources += ['backend/src/expert/config.py', 'backend/src/expert/storage.py', 'backend/src/common/storage.py']
             sources.append('backend/src/trajectory_flow/continuous_local_sdf.py')
             publish_record(output / 'experiment.json', {
-                'schema': 'local-sdf-independent-poc-v5', 'base_commit': '675817c111be30c8792caf9b1e14cc40f575698b',
+                'schema': 'local-sdf-independent-poc-v7', 'base_commit': '8434e9e9124e7366023f28acf11a25dc954687b2',
                 'settings': {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()},
                 'grid_mode': grid_mode, 'k_safe': ks, 'k_unsafe': ku,
                 'configurations': configurations, 'max_reference_quota': max_anchors,
@@ -181,8 +210,11 @@ def run_independent_poc(args: argparse.Namespace) -> dict:
                 'conditioning_fault': {'mode': 'obstacle_omission' if obstacle_fault else 'none',
                                        'probability': .5 if obstacle_fault else 0.,
                                        'physical_scene': 'unchanged; retrieval and validation use real geometry'},
-                'context_features': context_names,
-                'context_scales': scales[:len(context_names)].tolist(),
+                'context_modes': modes, 'reference_bank_context_mode': modes[0],
+                'context_schemas': {mode: feature_schemas[mode] for mode in modes},
+                'context_feature_files': feature_files,
+                'retrieval_environment': 'physical_scene_including_omitted_obstacles',
+                'configuration_columns': ['anchors', 'alpha', 'unsafe_alpha', 'context_mode'],
                 'score': 'minimum Frobenius / sqrt(J) within each available class context KNN',
                 'split_policy': 'independent RNG streams; all attempted geometry IDs reserved; one draw per geometry',
                 'repair_policy': ('nearest safe signature; minimum signature-accepted constant mixed strength on grid; '
@@ -193,14 +225,18 @@ def run_independent_poc(args: argparse.Namespace) -> dict:
                                                 count=max_anchors, budget=args.reference_budget, **common)
             print('Independent reference quotas filled', flush=True)
             detector = run_prepare_independent_banks(references, config, model, safety, output,
-                                                    seed=args.seed, k=ks, k_unsafe=ku, regime=regime)
-            counts = list(dict.fromkeys(n for n, _, _ in configurations))
+                                                    seed=args.seed, k=ks, k_unsafe=ku, regime=regime,
+                                                    context_mode=modes[0])
+            detectors = {mode: detector.with_context_mode(mode, references, output) for mode in modes}
+            groups = list(dict.fromkeys((n, mode) for n, _, _, mode in configurations))
 
-            def bank_for(n):
-                return detector if n == max_anchors else detector.subset(n, references)
+            def bank_for(n, mode):
+                base = detectors[mode]
+                return base if n == max_anchors else base.subset(n, references)
 
-            def path_for(n, a, u):
-                return output / f'a{n}_s{a}_u{u}' if grid_mode else output
+            def path_for(n, a, u, mode):
+                suffix = f'_ctx-{mode}' if len(modes) > 1 or mode != 'handcrafted' else ''
+                return output / f'a{n}_s{a}_u{u}{suffix}' if grid_mode else output
 
             def scores_for(rows, local):
                 # Reuse the same fixed-probe evaluations; only retrieval changes.
@@ -211,17 +247,18 @@ def run_independent_poc(args: argparse.Namespace) -> dict:
                                                  count=args.calibration, budget=args.calibration*2, **common)
             scores = run_independent_scoring(calibration, detector)
             thresholds = {}
-            for n in counts:
-                local = bank_for(n)
+            for n, mode in groups:
+                local = bank_for(n, mode)
                 records = {NAME: [g.record(local) for g in scores_for(scores, local)]}
-                for key in (key for key in configurations if key[0] == n):
-                    _, a, u = key
+                for key in (key for key in configurations if (key[0], key[3]) == (n, mode)):
+                    _, a, u, _ = key
                     target = path_for(*key)
                     if grid_mode:
                         target.mkdir()
                         publish_record(target / 'bank_selection.json', {
                             'safe_ids': local.safe.ids, 'unsafe_ids': () if local.unsafe is None else local.unsafe.ids,
                             'reference_bank': '../reference_bank.npz', 'k_safe': ks, 'k_unsafe': ku,
+                            'context_mode': mode, 'context_feature_bank': '../'+feature_files[mode],
                             'anchors': n, 'alpha': a, 'unsafe_alpha': u})
                     thresholds[key] = run_detection_calibration(records, target, alpha=a, unsafe_alpha=u,
                                                                  safe_only=regime == 'clear')
@@ -231,24 +268,25 @@ def run_independent_poc(args: argparse.Namespace) -> dict:
                                           count=args.test, budget=args.test*2, **common)
             scored = run_independent_scoring(test, detector)
             runs = []
-            for n in counts:
-                local = bank_for(n)
+            for n, mode in groups:
+                local = bank_for(n, mode)
                 local_scored = scores_for(scored, local)
                 records = {NAME: [g.record(local) for g in local_scored]}
-                for key in (key for key in configurations if key[0] == n):
-                    _, a, u = key
+                for key in (key for key in configurations if (key[0], key[3]) == (n, mode)):
+                    _, a, u, _ = key
                     target = path_for(*key)
                     detection = run_detection_evaluation(records, thresholds[key], target,
                                                           split='generalization_test')[0]
                     repair = run_independent_repair(local_scored, local, thresholds[key][NAME], safety, target,
                                                     intervals=args.intervals)
-                    runs.append({'anchors': n, 'alpha': a, 'unsafe_alpha': u, 'k_safe': ks, 'k_unsafe': ku,
+                    runs.append({'anchors': n, 'alpha': a, 'unsafe_alpha': u, 'context_mode': mode,
+                                 'k_safe': ks, 'k_unsafe': ku,
                                  'directory': str(target.relative_to(output)), 'detection': detection, 'repair': repair})
             model.assert_frozen()
             artifacts = {str(p.relative_to(output)): calculate_file_sha256(p) for p in sorted(output.rglob('*'))
                          if p.is_file() and p.name != 'status.json'}
             result = ({'runs': runs, 'development_grid': True} if grid_mode else
-                      {'detection': runs[0]['detection'], 'repair': runs[0]['repair']})
+                      {'context_mode': modes[0], 'detection': runs[0]['detection'], 'repair': runs[0]['repair']})
             result.update(artifacts=artifacts,
                           scope=f'independent {regime} primary draws; not closed-loop or repaired-output coverage')
             if grid_mode:
@@ -277,6 +315,10 @@ def main(argv=None) -> int:
         axis.add_argument('--'+name, type=kind, default=default)
         axis.add_argument('--'+name+'-grid', type=kind, nargs='+',
                           help='Replace scalar with a Cartesian development grid axis')
+    context_axis = parser.add_mutually_exclusive_group()
+    context_axis.add_argument('--context', choices=CONTEXT_MODES, default='handcrafted')
+    context_axis.add_argument('--context-grid', choices=CONTEXT_MODES, nargs='+',
+                              help='Compare retrieval representations on the common development cohort')
     parser.add_argument('--reference-budget', type=int, default=2500)
     parser.add_argument('--calibration', type=int, default=300)
     parser.add_argument('--test', type=int, default=300)

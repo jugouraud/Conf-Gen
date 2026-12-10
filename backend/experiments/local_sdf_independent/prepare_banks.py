@@ -13,8 +13,18 @@ from backend.experiments.local_sdf_independent.score_context import (
     ClassBank,
     context_features,
     run_context_scoring,
+    sdf_context_features,
 )
 from backend.src.trajectory_flow.local_sdf_model import make_local_context
+
+
+def retrieval_features(scene, config, mode: str) -> np.ndarray:
+    if mode == 'sdf':
+        return sdf_context_features(scene, config.grid)
+    if mode != 'handcrafted':
+        raise ValueError('Unknown context mode')
+    return context_features(scene, curved=config.dataset.curvature != (0., 0.),
+                            variable=config.dataset.include_s_bends)
 
 
 @dataclass(frozen=True)
@@ -27,6 +37,7 @@ class IndependentDetector:
     unsafe: ClassBank | None
     k: int
     k_unsafe: int | None = None
+    context_mode: str = 'handcrafted'
 
     def context(self, generation):
         return make_local_context(generation.scene_id, generation.scene.goal, generation.scene.speed,
@@ -36,11 +47,32 @@ class IndependentDetector:
     def signature(self, context):
         return probe_signature(self.model, context, self.states, self.times)
 
+    def features(self, generation) -> np.ndarray:
+        return retrieval_features(generation.scene, self.config, self.context_mode)
+
     def score(self, generation, signature):
-        curved = self.config.dataset.curvature != (0., 0.)
-        features = context_features(generation.scene, curved=curved)
-        return run_context_scoring(features, signature, self.safe, self.unsafe,
-                                   self.k, k_unsafe=self.k_unsafe)
+        return run_context_scoring(self.features(generation), signature, self.safe, self.unsafe,
+                                   self.k, k_unsafe=self.k_unsafe, context_mode=self.context_mode)
+
+    def with_context_mode(self, mode: str, references, output: Path) -> 'IndependentDetector':
+        """Replace retrieval features only; never regenerate probes or signatures."""
+        if mode == self.context_mode:
+            return self
+        scenes = {g.scene_id: g.scene for g in references}
+
+        def convert(bank):
+            if bank is None:
+                return None
+            features = np.stack([retrieval_features(scenes[key], self.config, mode) for key in bank.ids])
+            features.setflags(write=False)
+            return replace(bank, features=features)
+
+        detector = replace(self, safe=convert(self.safe), unsafe=convert(self.unsafe), context_mode=mode)
+        banks = {'safe': detector.safe, 'unsafe': detector.unsafe}
+        np.savez(output / f'context_features_{mode}.npz',
+                 **{f'{label}_{key}': np.asarray(getattr(bank, key)) for label, bank in banks.items()
+                    if bank is not None for key in ('ids', 'features')})
+        return detector
 
     def subset(self, count: int, references) -> 'IndependentDetector':
         """Nested first-eligible quotas, with the maximum bank's frozen probes."""
@@ -67,7 +99,7 @@ class IndependentDetector:
 
 def run_prepare_independent_banks(references, config, model, safety, output: Path, *,
                                   seed: int, k: int, regime: str = 'obstacle',
-                                  k_unsafe: int | None = None) -> IndependentDetector:
+                                  k_unsafe: int | None = None, context_mode: str = 'handcrafted') -> IndependentDetector:
     if regime not in ('clear', 'obstacle') or any(
             len(g.scene.circles) != (0 if regime == 'clear' else 1) for g in references):
         raise ValueError('Reference regime mismatch')
@@ -92,15 +124,16 @@ def run_prepare_independent_banks(references, config, model, safety, output: Pat
     banks = {}
     for label, rows in groups.items():
         contexts = tuple(map(context, rows))
-        curved = config.dataset.curvature != (0., 0.)
-        features = np.stack([context_features(g.scene, curved=curved) for g in rows])
+        features = np.stack([retrieval_features(g.scene, config, context_mode) for g in rows])
         signatures = np.stack([probe_signature(model, c, states, times) for c in contexts])
         features.setflags(write=False)
         signatures.setflags(write=False)
         banks[label] = ClassBank(tuple(g.scene_id for g in rows), contexts, features, signatures)
     np.savez(output / 'reference_bank.npz', states=states, times=times, probe_seeds=seeds,
+             context_mode=np.asarray(context_mode),
              probe_scene_ids=np.asarray([c.episode for c in probe_contexts]),
              **{f'{label}_{key}': np.asarray(getattr(bank, key)) for label, bank in banks.items()
                 for key in ('ids', 'features', 'signatures')})
     model.assert_frozen()
-    return IndependentDetector(model, config, states, times, banks['safe'], banks.get('unsafe'), k, k_unsafe)
+    return IndependentDetector(model, config, states, times, banks['safe'], banks.get('unsafe'),
+                               k, k_unsafe, context_mode)
