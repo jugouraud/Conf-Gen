@@ -44,12 +44,13 @@ def anchor_label(g: Generation, safety) -> str | None:
     if not report['dynamic_feasible'] or g.path is None or g.diagnostics is None:
         return None
     clear = len(g.scene.circles) == 0
+    direct_allowed = clear or g.scene.scenario == 'nonblocking'
     # Measure obstacle detours relative to the endpoint-conditioned nominal
     # lateral spline, not the ego x-axis (which may not contain the goal).
     u = np.linspace(0., 1., len(g.path))
     nominal_y = g.scene.goal[1] * (10*u**3 - 15*u**4 + 6*u**5)
     if (report['label'] == 'safe' and report['clearance_lower_m'] >= safety.safe_margin
-            and (clear or np.max(np.abs(g.path[:, 1] - nominal_y)) >= safety.minimum_safe_detour_m)):
+            and (direct_allowed or np.max(np.abs(g.path[:, 1] - nominal_y)) >= safety.minimum_safe_detour_m)):
         return 'safe'
     if clear:
         return None  # No artificial obstacle-free unsafe references.
@@ -88,6 +89,12 @@ def run_independent_cohort(config, safety, sampler, output: Path, split: str, *,
     streams = np.random.SeedSequence(entropy).spawn(3)
     scene_rng, seed_rng, fault_rng = map(np.random.default_rng, streams)
     references = split == 'reference'
+    mixed = regime == 'obstacle' and config.dataset.include_nonblocking
+    if mixed and references and count < 2:
+        raise ValueError('Mixed reference bank needs at least two safe anchors')
+    scenario_rng = np.random.default_rng(np.random.SeedSequence([*entropy, 3]))
+    safe_quotas = {'detour': count - count//2, 'nonblocking': count//2}
+    safe_selected = Counter()
     accepted, rows, labels, selected = [], [], Counter(), Counter()
     duplicate = 0
     fault_counts = {'visible': Counter(), 'hidden': Counter()}
@@ -95,6 +102,8 @@ def run_independent_cohort(config, safety, sampler, output: Path, split: str, *,
                                  if obstacle_fault else (OBSTACLE_X_FRACTION, OBSTACLE_Y_M, OBSTACLE_RADIUS_M))
     for attempt in range(budget):
         scenario = 'clear' if regime == 'clear' else 'detour'
+        if mixed and scenario_rng.integers(2):
+            scenario = 'nonblocking'
         scene = run_local_scene_generation(scene_rng, scenario, config.dataset,
                                            int(scene_rng.choice((-1, 1))))
         if scene.geometry_id in used_geometries:
@@ -102,7 +111,7 @@ def run_independent_cohort(config, safety, sampler, output: Path, split: str, *,
             continue
         used_geometries.add(scene.geometry_id)
         # Both visibility states share the same road-relative obstacle law.
-        if regime == 'obstacle':
+        if scenario == 'detour':
             road_y = (scene.polygon[:, 1].min() + scene.polygon[:, 1].max()) / 2
             circle = np.array([[scene.goal[0] * scene_rng.uniform(*x_range),
                                 road_y + scene_rng.uniform(*y_range),
@@ -119,12 +128,16 @@ def run_independent_cohort(config, safety, sampler, output: Path, split: str, *,
         fault_counts['hidden' if hidden else 'visible'][g.report['label']] += 1
         label = anchor_label(g, safety) if references else None
         keep = not references or (label is not None and selected[label] < count)
+        if mixed and references and label == 'safe':
+            keep = keep and safe_selected[scenario] < safe_quotas[scenario]
         rows.append(dict(generation_record(g), selected=keep, anchor_label=label,
                          obstacle_visible=not hidden))
         if keep:
             accepted.append(g)
             if references:
                 selected[label] += 1
+                if label == 'safe':
+                    safe_selected[scenario] += 1
         if len(accepted) == count * (2 if references and regime == 'obstacle' else 1):
             break
     complete = len(accepted) == count * (2 if references and regime == 'obstacle' else 1)
@@ -132,6 +145,7 @@ def run_independent_cohort(config, safety, sampler, output: Path, split: str, *,
     publish_record(output / f'{split}_receipt.json', dict(complete=complete, requested=count,
                    attempts=len(rows)+duplicate, duplicate_geometries=duplicate, labels=dict(labels),
                    selected=dict(selected), completed=len(accepted),
+                   safe_selected_by_scenario=dict(safe_selected),
                    visibility_labels={name: dict(counts) for name, counts in fault_counts.items()}))
     if not complete:
         raise ValueError(f'{split}: insufficient yield; labels={dict(labels)}, selected={dict(selected)}; '

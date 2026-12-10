@@ -1,6 +1,7 @@
 # Wide-detour geometry with independent lateral start/goal offsets (metres).
 [dataset]
 experiment_mode = "wide_detour"
+include_nonblocking = true
 seed = 20261208
 horizon = 32
 dt = 0.25

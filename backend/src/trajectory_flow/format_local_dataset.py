@@ -145,7 +145,7 @@ def run_local_dataset_generation(config: LocalDatasetConfig, output: Path,
                                                                 np.quantile(values, [0,.05,.5,.95,1]).tolist(), strict=True))
                                                 for split, values in clearance_values.items()},
                     "split_policy": "geometry family assigned before sampling; mirrored siblings stay together",
-                    "reference_policy": ("direct clear scenes; mandatory preferred-side wide detour on obstacle scenes"
+                    "reference_policy": ("direct clear and non-blocking scenes; mandatory preferred-side wide detour on detour scenes"
                                          if cfg.experiment_mode == "wide_detour" else
                                          "zero detour first; speed diversity; increasing signed detours only if no direct candidate passes"),
                     "target_semantics": "XY at fixed physical nodes; full bicycle state and continuous polynomial witness retained; no safety labels"}

@@ -16,9 +16,6 @@ from backend.experiments.local_sdf_detection.calibrate_detection import (
 from backend.experiments.local_sdf_detection.evaluate_detection import (
     run_detection_evaluation,
 )
-from backend.experiments.local_sdf_independent.evaluate_boundary_projection import (
-    run_boundary_projection_evaluation,
-)
 from backend.experiments.local_sdf_independent.generate_cohort import (
     FAULT_RADIUS_M,
     FAULT_X_FRACTION,
@@ -44,6 +41,7 @@ from backend.src.common.storage import (
     calculate_source_fingerprints,
 )
 from backend.src.expert.storage import publish_record
+from backend.src.trajectory_flow.continuous_local_sdf import ContinuousSDFArchitecture
 from backend.src.trajectory_flow.local_sdf_model import (
     SDFTrajectoryFlowModel,
     make_local_context,
@@ -68,13 +66,9 @@ def run_independent_poc(args: argparse.Namespace) -> dict:
             or not 0 <= args.seed < 2**32):
         raise ValueError('Invalid POC sizes, K, alpha or budget')
     obstacle_fault = getattr(args, 'obstacle_fault', False)
-    strength_ablation = getattr(args, 'strength_ablation', False)
-    final_strength = getattr(args, 'final_strength', None)
     regime = getattr(args, 'regime', 'obstacle')
-    if regime not in ('obstacle', 'clear') or (regime == 'clear' and (obstacle_fault or final_strength is not None)):
-        raise ValueError('Clear regime requires no obstacle fault or legacy final projection')
-    if final_strength is not None and (strength_ablation or not 0 <= final_strength <= 1):
-        raise ValueError('Final strength must be finite and in [0, 1], without ablation')
+    if regime not in ('obstacle', 'clear') or (regime == 'clear' and obstacle_fault):
+        raise ValueError('Clear regime requires no obstacle fault')
     output = args.output.resolve()
     for source in (args.training_dataset, args.checkpoint):
         source = source.resolve()
@@ -93,13 +87,15 @@ def run_independent_poc(args: argparse.Namespace) -> dict:
     torch.set_num_threads(args.threads)
     with threadpool_limits(limits=args.threads):
         model = load_flow_checkpoint(args.checkpoint, expected_sha256=args.sha256, device=args.device)
-        if (not isinstance(model, SDFTrajectoryFlowModel) or model.architecture.grid != config.grid
+        if (not isinstance(model, SDFTrajectoryFlowModel)
+                or not isinstance(model.architecture, ContinuousSDFArchitecture)
+                or model.architecture.grid != config.grid
                 or (model.architecture.horizon, model.architecture.dt) != (config.dataset.horizon, config.dataset.dt)
                 or checkpoint['dataset_id'] != nominal['manifest_sha256']
                 or checkpoint['expert_manifest_sha256'] != nominal_hash
                 or set(checkpoint['fit_groups']) != {r['geometry_id'] for r in rows if r['split'] == 'train'}
                 or set(checkpoint['validation_groups']) != {r['geometry_id'] for r in rows if r['split'] == 'validation'}):
-            raise ValueError('Checkpoint is not bound to the supplied nominal dataset')
+            raise ValueError('Continuous checkpoint required and must be bound to the supplied nominal dataset')
         model.assert_frozen()
         dimension = 9 * model.codec.dimension
         if dimension > 2048 or max(2*args.anchors, args.calibration, args.test)*dimension > 4_000_000:
@@ -128,10 +124,9 @@ def run_independent_poc(args: argparse.Namespace) -> dict:
             sources += [f'backend/src/trajectory_flow/{name}.py' for name in (
                 'local_dataset_config', 'generate_local_scenes', 'local_sdf_model', 'read_local_dataset', 'sample', 'train')]
             sources += ['backend/src/expert/config.py', 'backend/src/expert/storage.py', 'backend/src/common/storage.py']
-            if getattr(model.architecture, 'boundary_mode', None) == 'continuous':
-                sources.append('backend/src/trajectory_flow/continuous_local_sdf.py')
+            sources.append('backend/src/trajectory_flow/continuous_local_sdf.py')
             publish_record(output / 'experiment.json', {
-                'schema': 'local-sdf-independent-poc-v2', 'base_commit': 'ed0e497c5e376b2ace457aca77acffbaa669ff82',
+                'schema': 'local-sdf-independent-poc-v3', 'base_commit': '846f836cfc58f22212a28a726d8300f2337644d7',
                 'settings': {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()},
                 'nominal_config': asdict(config), 'safety': asdict(safety), 'model_revision': model.revision,
                 'architecture': asdict(model.architecture), 'weights_sha256': args.sha256,
@@ -140,10 +135,14 @@ def run_independent_poc(args: argparse.Namespace) -> dict:
                 'runtime': {'python': platform.python_version(), 'numpy': np.__version__, 'torch': str(torch.__version__)},
                 'source_sha256': calculate_source_fingerprints(sources),
                 'obstacle_distribution': {
-                    'x_fraction': FAULT_X_FRACTION if obstacle_fault else OBSTACLE_X_FRACTION,
-                    'y_m': FAULT_Y_M if obstacle_fault else OBSTACLE_Y_M,
+                    'nonblocking_probability': .5 if regime == 'obstacle' and config.dataset.include_nonblocking else 0.,
+                    'nonblocking_law': 'dataset roadside endpoint corridor; see nominal_config',
+                    'safe_anchor_quota': 'half nonblocking, remainder detour when mixed',
+                    'detour_x_fraction': FAULT_X_FRACTION if obstacle_fault else OBSTACLE_X_FRACTION,
+                    'detour_y_m': FAULT_Y_M if obstacle_fault else OBSTACLE_Y_M,
                     'y_reference': 'road_center',
-                    'radius_m': FAULT_RADIUS_M if obstacle_fault else OBSTACLE_RADIUS_M},
+                    'detour_radius_m': FAULT_RADIUS_M if obstacle_fault else OBSTACLE_RADIUS_M,
+                },
                 'conditioning_fault': {'mode': 'obstacle_omission' if obstacle_fault else 'none',
                                        'probability': .5 if obstacle_fault else 0.,
                                        'physical_scene': 'unchanged; retrieval and validation use real geometry'},
@@ -152,10 +151,8 @@ def run_independent_poc(args: argparse.Namespace) -> dict:
                 'context_scales': CONTEXT_SCALES[:5 if regime == 'clear' else 8].tolist(),
                 'score': 'minimum Frobenius / sqrt(J) within each available class context KNN',
                 'split_policy': 'independent RNG streams; all attempted geometry IDs reserved; one draw per geometry',
-                'repair_policy': ('nearest safe signature in context subset; minimum, .75, .8, .9 and 1.0 constant mixed strengths; '
-                                  'signature acceptance for each; physical gate selects least feasible tested candidate'
-                                  if strength_ablation else
-                                  'nearest safe signature in context subset; constant mixed strength; signature-only schedule acceptance'),
+                'repair_policy': ('nearest safe signature; minimum signature-accepted constant mixed strength on grid; '
+                                  'raw physical evaluation only'),
             })
             common = dict(seed=args.seed, used_geometries=used, obstacle_fault=obstacle_fault, regime=regime)
             references = run_independent_cohort(config, safety, sampler, output, 'reference',
@@ -178,8 +175,7 @@ def run_independent_poc(args: argparse.Namespace) -> dict:
             detection = run_detection_evaluation({NAME: [g.record(detector) for g in scored]}, thresholds,
                                                   output, split='generalization_test')[0]
             repair = run_independent_repair(scored, detector, thresholds[NAME], safety, output,
-                                            intervals=args.intervals, strength_ablation=strength_ablation,
-                                            fixed_strength=final_strength)
+                                            intervals=args.intervals)
             model.assert_frozen()
             artifacts = {str(p.relative_to(output)): calculate_file_sha256(p) for p in sorted(output.rglob('*'))
                          if p.is_file() and p.name != 'status.json'}
@@ -212,29 +208,11 @@ def main(argv=None) -> int:
     parser.add_argument('--alpha', type=float, default=.05)
     parser.add_argument('--unsafe-alpha', type=float, default=.05)
     parser.add_argument('--intervals', type=int, default=10)
-    parser.add_argument('--strength-ablation', action='store_true',
-                        help='Compare minimum, .75, .8, .9, 1.0 and least physically feasible tested strength')
     parser.add_argument('--seed', type=int, default=20261210)
     parser.add_argument('--threads', type=int, default=2)
     parser.add_argument('--device', choices=('cpu', 'cuda'), default='cpu')
-    parser.add_argument('--final-strength', type=float,
-                        help='One finite fixed repair strength in [0, 1], then boundary smoothing and physical gate')
     args = parser.parse_args(argv)
-    if args.final_strength is not None:
-        if not 0 <= args.final_strength <= 1:
-            parser.error('--final-strength must be finite and in [0, 1]')
-        if args.strength_ablation:
-            parser.error('--final-strength cannot be combined with --strength-ablation')
-        final_output = args.output.resolve().with_name(args.output.resolve().name + '-final')
-        if final_output.exists() or any(
-                final_output == p or final_output in p.parents or p in final_output.parents
-                for p in (args.training_dataset.resolve(), args.checkpoint.resolve())):
-            parser.error('Final output must be a fresh directory separate from frozen inputs')
     result = run_independent_poc(args)
-    if args.final_strength is not None:
-        final = run_boundary_projection_evaluation(args.output, final_output, repair_policy='minimum',
-                                                   smoothness=10., export_final=True)
-        result = dict(result, final_output=str(final_output), final=final['final'])
     print(json.dumps(result, indent=2, allow_nan=False))
     return 0
 

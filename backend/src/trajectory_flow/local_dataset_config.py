@@ -39,8 +39,12 @@ class DatasetSettings:
     minimum_progress: float = 5.0
     minimum_path_difference: float = 0.15
     experiment_mode: str = "efficient"
+    include_nonblocking: bool = False
 
     def __post_init__(self) -> None:
+        if type(self.include_nonblocking) is not bool or (
+                self.include_nonblocking and self.experiment_mode != "wide_detour"):
+            raise ValueError("Non-blocking obstacles require wide-detour geometry")
         if self.experiment_mode not in ("efficient", "wide_detour"):
             raise ValueError("Unknown local scene/reference policy")
         for name, low, high in (
@@ -86,9 +90,15 @@ class DatasetSettings:
                 self.track_width[0] / 2 - 0.25 - self.clearance):
             raise ValueError("Wide-detour endpoint offsets exceed usable road half-width")
 
+        if self.include_nonblocking and (max(self.start_offset, self.goal_offset) + 2*self.obstacle_radius[1]
+                + 0.25 + self.clearance + 0.15 >= self.track_width[0]/2):
+            raise ValueError("Road too narrow for non-blocking obstacle clearance")
+
     @property
     def scenarios(self) -> tuple[str, ...]:
-        return ("clear", "detour") if self.experiment_mode == "wide_detour" else SCENARIOS
+        if self.experiment_mode == "wide_detour":
+            return ("clear", "detour", "nonblocking") if self.include_nonblocking else ("clear", "detour")
+        return SCENARIOS
 
     def groups(self, split: str) -> int:
         if split not in SPLITS:
@@ -114,6 +124,8 @@ class LocalDatasetConfig:
         if (not np.isclose(self.grid.y_min, -self.grid.y_max, rtol=0, atol=1e-9)
                 or not np.isclose(self.vehicle.state_lower[1], -self.vehicle.state_upper[1], rtol=0, atol=1e-9)):
             raise ValueError("Mirrored augmentation requires symmetric lateral grid and vehicle bounds")
+        if self.dataset.include_nonblocking and self.vehicle.footprint_radius != 0.25:
+            raise ValueError("Non-blocking geometry assumes a 0.25 m footprint")
         if self.dataset.initial_speed[1] >= self.vehicle.max_speed:
             raise ValueError("Initial speed distribution exceeds vehicle speed limit")
         if self.dataset.obstacle_radius[0] < self.grid.resolution / np.sqrt(2):

@@ -1,18 +1,17 @@
-# Continuous-driving experiment (straight, aligned baseline)
+# Continuous-driving experiment (flexible endpoints, mixed obstacles)
 
-Base: `mpc_integration` 5b77cbcfc0f933884260648b02342496706daf63.
+Base: `mpc_integration` 846f836cfc58f22212a28a726d8300f2337644d7.
 
 ## Scope and contracts
 
 The existing wide-detour expert generator already samples positive speed
 0.85–1.10 m/s, validates continuous forward speed >0.10 m/s, and does not
-impose a terminal stop. Keep identical scene geometry, horizon 32, dt .25 s,
-vehicle limits, expert sampling and training groups for the first ablation.
+impose a terminal stop. Keep horizon 32, dt .25 s, vehicle limits and existing per-scenario quotas.
 No nonzero initial steering, curved roads, emergency stopping or online MPC
 is added here: those require a later context/state schema revision. The clear
 bank generator now samples real road-only scenes. There are no phantom circles.
 
-The opt-in model uses the same four immutable header slots, now
+The required model uses the same four immutable header slots, now
 [speed_mps, reserved_zero, goal_x_m, goal_y_m], with 24 learned normalized
 residual coordinates. A speed-conditioned particular solution and two smooth
 null-space spline bases enforce start/end XY, initial (v,0) and initial
@@ -33,7 +32,7 @@ when comparing models on the exact same already generated, frozen dataset.
 
 ```sh
 uv run python -m backend.experiments.local_sdf_training.generate_dataset \
-  --config backend/experiments/local_sdf_training/wide_detour.toml \
+  --config backend/experiments/local_sdf_training/flexible_endpoints.toml \
   --output runs/continuous-data
 uv run python -m backend.experiments.local_sdf_training.train_model \
   --dataset runs/continuous-data \
@@ -52,17 +51,15 @@ uv run python -m backend.experiments.local_sdf_independent.pipeline \
   --sha256 "$SHA" --output runs/continuous-obstacle --regime obstacle \
   --obstacle-fault --anchors 30 --reference-budget 2000 \
   --calibration 300 --test 200 --k 5 --alpha .05 --unsafe-alpha .05 \
-  --intervals 10 --strength-ablation --seed 20261213
+  --intervals 10 --seed 20261213
 uv run python -m backend.experiments.local_sdf_independent.pipeline \
   --training-dataset runs/continuous-data --checkpoint runs/continuous-model \
   --sha256 "$SHA" --output runs/continuous-clear --regime clear \
   --anchors 30 --reference-budget 1000 --calibration 300 --test 200 \
-  --k 5 --alpha .01 --intervals 10 --strength-ablation --seed 20261214
+  --k 5 --alpha .01 --intervals 10 --seed 20261214
 ```
 
-Use the same obstacle configuration and seed for the legacy model baseline
-on the same dataset, in a fresh output directory, and use its own trusted
-SHA. The obstacle fault mixture is controlled synthetic conditioning omission;
+The obstacle fault mixture is controlled synthetic conditioning omission;
 physical context retrieval and validation still see the real obstacle.
 Clear context KNN uses goal x, speed, road width, goal y and road-centre y. The clear safe bank includes
 feasible original model draws with sufficient clearance, with no minimum
@@ -72,10 +69,9 @@ calibration draws for a finite rank). No unsafe cutoff or coverage exists in
 that regime. Fixed probes cannot distinguish seed-only failures at identical
 conditioning. This is not repaired-output conformal coverage.
 
-## Flexible lateral endpoints (opt-in)
+## Flexible lateral endpoints and non-blocking obstacles
 
-Use `flexible_endpoints.toml` instead of `wide_detour.toml` in the dataset
-command and choose fresh output directories for every stage. The preset
+The default `flexible_endpoints.toml` preset
 samples independent start and goal offsets uniformly in [-0.5, 0.5] m
 relative to the straight road centre. In ego coordinates the start is always
 (0, 0), the road centre is shifted, and goal y can reach +/-1 m. Initial
@@ -90,32 +86,31 @@ Independent context KNN now includes goal y and road-centre y (each scaled by
 1 m); clear and obstacle feature vectors have 5 and 8 entries respectively.
 Obstacle sampling uses the same offset law relative to road centre; the safe
 anchor detour is measured relative to the quintic lateral endpoint transition.
-Aligned presets retain zero endpoint offsets. Do not compare thresholds from
+Aligned historical presets retain zero endpoint offsets. The new preset adds
+625/125/125 non-blocking geometry groups (train/validation/test), with two
+validated direct references and their mirrors per group: 10,500 targets total
+across the three scenarios. The one roadside circle lies beyond the entire
+endpoint lateral corridor by its radius, vehicle footprint, configured
+clearance and 0.15 m extra margin. The circle remains in the unified SDF.
+In the independent obstacle regime, a separate RNG chooses non-blocking
+or detour geometry with equal probability before inference. The safe anchor
+quota reserves floor(N/2) for non-blocking and the remainder for detour;
+unsafe anchors still require actual collision witnesses. Calibration/test
+retain every draw and labels are physical, not scenario-derived. Clear
+remains obstacle-free and safe-only. Fault omission remains independent. Do not compare thresholds from
 different feature schemas or reuse old checkpoints after source changes.
 
-## Steering comparison
+## Minimum acceptance strength
 
-The existing strength ablation selects the minimum signature-accepted
-constant amplitude in {.1,...,1.0} and separately tests .9, with the same
-anchor, seed, solver, nominal context, actual-field signature verification and
-physical validator. Do not use --final-strength: it invokes legacy projection.
-All results here are raw decoded references, no boundary postprocessing.
-`repair_ablation/minimum_vs_fixed_090.json` compares the two predeclared
-policies on all test primaries, including false negatives, abstentions,
-mean integrated strength, dynamic failures and validated-reference counts.
-The original `repair_ablation/comparison.json` includes additional existing
-exploratory strengths and physical-gate policy; do not tune on final test.
-An original path retained in effective accounting is not a fallback to release
-when repair fails. A validated reference needs accepted/unchanged status,
-resolved safe clearance and dynamic feasibility. No MPC execution is implied.
-
-Before progressing, compare nominal dynamic failure types, raw repaired
-feasible-safe rates, false positives, full-denominator recovery, abstentions
-and safe regressions. Target minimum steering comparable to .9; no guarantee
-of matching fixed strength. Predeclare any noninferiority margin and perform
-fresh independent evaluation before making a statistical claim. If reference
-quotas or calibration ranks fail, increase independent development/sample
-budgets without changing margins or selecting final-test cases.
+For a flagged signature, select the nearest safe signature within its context
+subset. Search the existing constant grid {1/I, ..., 1}, I = intervals, and
+choose the smallest value accepted by the frozen safe/unsafe decision rule
+(safe-only in the clear regime). Verify the actual repaired field at the probes,
+replay the original seed, and sample one repaired reference. If no schedule
+passes, abstain; if physical validation fails, record the failure without trying
+another strength. No fixed-strength comparisons, physical-gate selection or
+boundary projection occur in the active pipeline. Raw decoded references are
+not guaranteed safe or suitable for MPC; no repaired-output coverage is claimed.
 
 ## Checks
 
@@ -130,7 +125,7 @@ uv run pytest tests/unit/test_continuous_local_sdf.py \
 ```
 
 CORE.WORK1–8, CORE.CODE1–7, CORE.PIPE1–5, CORE.INPUT1/6,
-CORE.TEST1/3/5/6/10/12, BE.WORK9/11, BE.CODE5/8 apply. This is an opt-in
+CORE.TEST1/3/5/6/10/12, BE.WORK9/11, BE.CODE5/8 apply. This is a
 scientific experiment, not a production release policy. Reuse existing stage
 H1s, immutable input artifacts and atomic receipt publication. The new codec
 is an explicit compatibility boundary, not a new network or dependency.

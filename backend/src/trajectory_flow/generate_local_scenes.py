@@ -171,7 +171,14 @@ def run_local_scene_generation(rng: np.random.Generator, scenario: str, settings
         return frame.to_local(placement.to_world(points))
 
     circles = []
-    if wide and scenario == "detour":
+    if wide and scenario == "nonblocking":
+        # The quintic endpoint transition stays between the two endpoint y values.
+        # Keep the whole circle outside that corridor, including footprint and margin.
+        radius = rng.uniform(*settings.obstacle_radius)
+        inner = max(side * start_y, side * goal_offset) + radius + 0.25 + settings.clearance + 0.15
+        outer = width / 2 - radius
+        circles.append((length * rng.uniform(0.38, 0.62), side * rng.uniform(inner, outer), radius))
+    elif wide and scenario == "detour":
         # Slight offset makes the intended side observable in the SDF; mirroring
         # balances left/right without supplying a guidance token to the model.
         circles.append((length * rng.uniform(0.45, 0.55),

@@ -117,3 +117,39 @@ def test_fault_omits_only_model_obstacle_and_labels_actual_path(tmp_path):
         receipt = json.loads((tmp_path / f'{split}_receipt.json').read_text())
         assert sum(v['unsafe'] for v in receipt['visibility_labels'].values()) == 16
     assert len(used) == 32
+
+
+def test_mixed_obstacle_population_keeps_direct_safe_anchors_and_all_primaries(tmp_path):
+    config, safety = settings()
+    config = replace(config, dataset=replace(config.dataset, include_nonblocking=True))
+
+    def mixed_sampler(scene_id, scene, sdf, seed):
+        if scene.scenario == 'nonblocking':
+            x, y = build_reference_spline(scene, 8., 0., 0., 0.)
+            u = np.linspace(0, 1, 33)
+            return np.column_stack((x(u), y(u)))
+        return sample(scene_id, scene, sdf, seed)
+
+    used = set()
+    refs = run_independent_cohort(config, safety, mixed_sampler, tmp_path, 'reference',
+                                  seed=23, count=4, budget=300, used_geometries=used)
+    safe = [g for g in refs if g.report['label'] == 'safe']
+    assert sorted(g.scene.scenario for g in safe) == ['detour', 'detour', 'nonblocking', 'nonblocking']
+    assert len(refs) == 8
+    before = used.copy()
+    for split in ('calibration', 'generalization_test'):
+        draws = run_independent_cohort(config, safety, mixed_sampler, tmp_path, split,
+                                       seed=23, count=32, budget=64, used_geometries=used,
+                                       obstacle_fault=True)
+        assert len(draws) == 32
+        assert {g.scene.scenario for g in draws} == {'detour', 'nonblocking'}
+        rows = [json.loads(line) for line in (tmp_path / f'{split}.jsonl').read_text().splitlines()]
+        assert all(row['selected'] for row in rows)
+        for g, row in zip(draws, rows, strict=True):
+            assert g.scene.geometry_id not in before and len(g.scene.circles) == 1
+            if g.scene.scenario == 'nonblocking':
+                assert g.report['label'] == 'safe'
+                expected = rasterize_sdf(g.scene if row['obstacle_visible'] else
+                                         replace(g.scene, circles=np.empty((0, 3))), config.grid)
+                np.testing.assert_array_equal(g.sdf, expected)
+        before = used.copy()

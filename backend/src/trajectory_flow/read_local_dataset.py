@@ -104,8 +104,9 @@ def read_local_scene(root: Path, row: dict, config: LocalDatasetConfig) -> dict[
         # deviation basis equals one, independently of the physical node grid.
         amplitude = result["coefficients"][:, 1] @ (0.5 ** np.arange(8)) - 0.5 * result["goal"][1]
         low, high = config.dataset.lateral_deviation
-        if row["scenario"] == "clear":
-            valid = len(result["circles"]) == 0 and np.allclose(amplitude, 0., atol=1e-9, rtol=0)
+        if row["scenario"] in ("clear", "nonblocking"):
+            valid = (len(result["circles"]) == int(row["scenario"] == "nonblocking")
+                     and np.allclose(amplitude, 0., atol=1e-9, rtol=0))
         else:
             valid = (len(result["circles"]) == 1 and np.all(np.abs(amplitude) >= low - 1e-9)
                      and np.all(np.abs(amplitude) <= high + 1e-9))

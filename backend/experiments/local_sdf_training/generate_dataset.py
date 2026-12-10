@@ -11,7 +11,7 @@ from backend.src.trajectory_flow.local_dataset_config import LocalDatasetConfig
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, default=Path(__file__).with_name("dataset.toml"))
+    parser.add_argument("--config", type=Path, default=Path(__file__).with_name("flexible_endpoints.toml"))
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     config = LocalDatasetConfig.from_record(read_toml_config(args.config))

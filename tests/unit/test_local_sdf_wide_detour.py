@@ -75,11 +75,13 @@ def test_wide_dataset_roundtrip_and_split_contract(tmp_path):
 def test_flexible_endpoint_dataset_roundtrip(tmp_path):
     cfg = wide_config()
     cfg = replace(cfg, dataset=replace(cfg.dataset, start_offset=.5, goal_offset=.5,
-                                       train_groups_per_scenario=1,
+                                       include_nonblocking=True, train_groups_per_scenario=1,
                                        validation_groups_per_scenario=1, test_groups_per_scenario=1))
     root = tmp_path / "flexible"
     report = run_local_dataset_generation(cfg, root)
-    assert report["geometry_count"] == 6 and report["target_count"] == 24
+    assert report["geometry_count"] == 9 and report["target_count"] == 36
+    for split in ("train", "validation", "test"):
+        assert report["scenario_balance"][split]["nonblocking"]["direct"] == 4
     _, frozen = read_local_metadata(root)
     assert frozen.dataset.start_offset == frozen.dataset.goal_offset == .5
     goals, centers = [], []
@@ -95,6 +97,12 @@ def test_flexible_endpoint_dataset_roundtrip(tmp_path):
         np.testing.assert_allclose(data["states"][:, -1, :2],
                                    np.tile(data["goal"], (row["references"], 1)), atol=1e-7)
         assert np.min(data["clearance"]) >= .35
+        if row["scenario"] == "nonblocking":
+            assert data["circles"].shape == (1, 3)
+            assert np.all(data["deviation_side"] == 0)
+            _, y, radius = data["circles"][0]
+            assert min(abs(y), abs(y - data["goal"][1])) - radius >= .25 + .35 + .15 - 1e-9
+            assert low - 1e-9 <= y-radius and y+radius <= high + 1e-9
     assert min(goals) < 0 < max(goals)
     assert min(centers) < 0 < max(centers)
     with pytest.raises(ValueError, match="endpoint offsets"):
