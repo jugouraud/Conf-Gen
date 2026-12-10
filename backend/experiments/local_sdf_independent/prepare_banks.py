@@ -1,6 +1,6 @@
 """H1: freeze independent reference contexts and fixed unconditional probes."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -26,6 +26,7 @@ class IndependentDetector:
     safe: ClassBank
     unsafe: ClassBank | None
     k: int
+    k_unsafe: int | None = None
 
     def context(self, generation):
         return make_local_context(generation.scene_id, generation.scene.goal, generation.scene.speed,
@@ -36,17 +37,43 @@ class IndependentDetector:
         return probe_signature(self.model, context, self.states, self.times)
 
     def score(self, generation, signature):
-        return run_context_scoring(context_features(generation.scene), signature, self.safe, self.unsafe, self.k)
+        return run_context_scoring(context_features(generation.scene), signature, self.safe, self.unsafe,
+                                   self.k, k_unsafe=self.k_unsafe)
+
+    def subset(self, count: int, references) -> 'IndependentDetector':
+        """Nested first-eligible quotas, with the maximum bank's frozen probes."""
+        mixed = self.unsafe is not None and self.config.dataset.include_nonblocking
+        scenarios = {g.scene_id: g.scene.scenario for g in references}
+
+        def take(bank, safe_class):
+            if bank is None:
+                return None
+            indices = list(range(count))
+            if safe_class and mixed:
+                indices = sorted([i for i, key in enumerate(bank.ids) if scenarios[key] == 'detour'][:count-count//2]
+                                 + [i for i, key in enumerate(bank.ids) if scenarios[key] == 'nonblocking'][:count//2])
+            if len(indices) != count or count > len(bank.ids):
+                raise ValueError('Invalid nested reference quota')
+            features, signatures = bank.features[indices], bank.signatures[indices]
+            features.setflags(write=False)
+            signatures.setflags(write=False)
+            return ClassBank(tuple(bank.ids[i] for i in indices), tuple(bank.contexts[i] for i in indices),
+                             features, signatures)
+
+        return replace(self, safe=take(self.safe, True), unsafe=take(self.unsafe, False))
 
 
 def run_prepare_independent_banks(references, config, model, safety, output: Path, *,
-                                  seed: int, k: int, regime: str = 'obstacle') -> IndependentDetector:
+                                  seed: int, k: int, regime: str = 'obstacle',
+                                  k_unsafe: int | None = None) -> IndependentDetector:
     if regime not in ('clear', 'obstacle') or any(
             len(g.scene.circles) != (0 if regime == 'clear' else 1) for g in references):
         raise ValueError('Reference regime mismatch')
     labels = ('safe',) if regime == 'clear' else ('safe', 'unsafe')
     groups = {label: [g for g in references if g.report['label'] == label] for label in labels}
-    if (min(map(len, groups.values())) < max(3, k)
+    if (not 1 <= k <= len(groups['safe']) or len(groups['safe']) < 3
+            or (regime == 'obstacle' and not 1 <= (k if k_unsafe is None else k_unsafe) <= len(groups['unsafe']))
+            or (regime == 'obstacle' and len(groups['unsafe']) < 3)
             or len({g.scene.geometry_id for g in references}) != len(references)
             or sum(map(len, groups.values())) != len(references)):
         raise ValueError('Invalid independent reference bank')
@@ -73,4 +100,4 @@ def run_prepare_independent_banks(references, config, model, safety, output: Pat
              **{f'{label}_{key}': np.asarray(getattr(bank, key)) for label, bank in banks.items()
                 for key in ('ids', 'features', 'signatures')})
     model.assert_frozen()
-    return IndependentDetector(model, config, states, times, banks['safe'], banks.get('unsafe'), k)
+    return IndependentDetector(model, config, states, times, banks['safe'], banks.get('unsafe'), k, k_unsafe)

@@ -3,7 +3,8 @@
 import argparse
 import json
 import platform
-from dataclasses import asdict
+from dataclasses import asdict, replace
+from itertools import product
 from pathlib import Path
 
 import numpy as np
@@ -56,15 +57,39 @@ from backend.src.trajectory_flow.train import load_flow_checkpoint
 NAME = 'context_knn'
 
 
+def configuration_grid(args: argparse.Namespace) -> tuple:
+    """Resolve legacy scalar flags or explicit Cartesian development axes."""
+    axes = [(getattr(args, name+'_grid', None), getattr(args, name))
+            for name in ('anchors', 'alpha', 'unsafe_alpha')]
+    grid_mode = any(values is not None for values, _ in axes)
+    anchors, alphas, unsafe_alphas = [tuple(values) if values is not None else (scalar,)
+                                      for values, scalar in axes]
+    regime = getattr(args, 'regime', 'obstacle')
+    ks = getattr(args, 'k_safe', None)
+    ku = getattr(args, 'k_unsafe', None)
+    ks = args.k if ks is None else ks
+    if regime == 'clear':
+        if ku is not None or axes[2][0] is not None:
+            raise ValueError('Clear regime has no unsafe K or unsafe alpha grid')
+    else:
+        ku = args.k if ku is None else ku
+    if (any(not axis or len(set(axis)) != len(axis) for axis in (anchors, alphas, unsafe_alphas))
+            or len(anchors)*len(alphas)*len(unsafe_alphas) > 64
+            or any(not 3 <= n <= 1000 or not 1 <= ks <= n or (ku is not None and not 1 <= ku <= n)
+                   or not 2*n <= args.reference_budget <= 10000 for n in anchors)
+            or any(not 0 < a < 1 for a in (*alphas, *unsafe_alphas))):
+        raise ValueError('Invalid POC grid sizes, K, alpha or budget (maximum 64 configurations)')
+    return grid_mode, ks, ku, list(product(anchors, alphas, unsafe_alphas))
+
+
 def run_independent_poc(args: argparse.Namespace) -> dict:
-    """Compose the stages once; no evaluation data enters calibration or selection."""
-    if (not 3 <= args.anchors <= 1000 or not 1 <= args.k <= args.anchors
-            or not 2*args.anchors <= args.reference_budget <= 10000
-            or not 1 <= args.calibration <= 2000 or not 1 <= args.test <= 2000
-            or not 0 < args.alpha < 1 or not 0 < args.unsafe_alpha < 1
+    """Freeze all calibrations before the common held-out draws; no test-driven selection."""
+    grid_mode, ks, ku, configurations = configuration_grid(args)
+    max_anchors = max(n for n, _, _ in configurations)
+    if (not 1 <= args.calibration <= 2000 or not 1 <= args.test <= 2000
             or not 1 <= args.intervals <= 100 or not 1 <= args.threads <= 32
             or not 0 <= args.seed < 2**32):
-        raise ValueError('Invalid POC sizes, K, alpha or budget')
+        raise ValueError('Invalid POC sizes or budget')
     obstacle_fault = getattr(args, 'obstacle_fault', False)
     regime = getattr(args, 'regime', 'obstacle')
     if regime not in ('obstacle', 'clear') or (regime == 'clear' and obstacle_fault):
@@ -98,7 +123,7 @@ def run_independent_poc(args: argparse.Namespace) -> dict:
             raise ValueError('Continuous checkpoint required and must be bound to the supplied nominal dataset')
         model.assert_frozen()
         dimension = 9 * model.codec.dimension
-        if dimension > 2048 or max(2*args.anchors, args.calibration, args.test)*dimension > 4_000_000:
+        if dimension > 2048 or max(2*max_anchors, args.calibration, args.test)*dimension > 4_000_000:
             raise ValueError('Fixed probe matrix budget exceeded')
 
         def sampler(scene_id, scene, sdf, seed):
@@ -126,8 +151,10 @@ def run_independent_poc(args: argparse.Namespace) -> dict:
             sources += ['backend/src/expert/config.py', 'backend/src/expert/storage.py', 'backend/src/common/storage.py']
             sources.append('backend/src/trajectory_flow/continuous_local_sdf.py')
             publish_record(output / 'experiment.json', {
-                'schema': 'local-sdf-independent-poc-v3', 'base_commit': '846f836cfc58f22212a28a726d8300f2337644d7',
+                'schema': 'local-sdf-independent-poc-v4', 'base_commit': 'ce74ff243737aa6baf4f50c24e65a92c4a3b2767',
                 'settings': {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()},
+                'grid_mode': grid_mode, 'k_safe': ks, 'k_unsafe': ku,
+                'configurations': configurations, 'max_reference_quota': max_anchors,
                 'nominal_config': asdict(config), 'safety': asdict(safety), 'model_revision': model.revision,
                 'architecture': asdict(model.architecture), 'weights_sha256': args.sha256,
                 'nominal_metadata_sha256': nominal_hash, 'nominal_manifest_sha256': nominal['manifest_sha256'],
@@ -156,31 +183,69 @@ def run_independent_poc(args: argparse.Namespace) -> dict:
             })
             common = dict(seed=args.seed, used_geometries=used, obstacle_fault=obstacle_fault, regime=regime)
             references = run_independent_cohort(config, safety, sampler, output, 'reference',
-                                                count=args.anchors, budget=args.reference_budget, **common)
+                                                count=max_anchors, budget=args.reference_budget, **common)
             print('Independent reference quotas filled', flush=True)
             detector = run_prepare_independent_banks(references, config, model, safety, output,
-                                                    seed=args.seed, k=args.k, regime=regime)
-            del references
+                                                    seed=args.seed, k=ks, k_unsafe=ku, regime=regime)
+            counts = list(dict.fromkeys(n for n, _, _ in configurations))
+
+            def bank_for(n):
+                return detector if n == max_anchors else detector.subset(n, references)
+
+            def path_for(n, a, u):
+                return output / f'a{n}_s{a}_u{u}' if grid_mode else output
+
+            def scores_for(rows, local):
+                # Reuse the same fixed-probe evaluations; only retrieval changes.
+                return rows if local is detector else [replace(g, scores=local.score(g.generation, g.signature))
+                                                         if g.signature is not None else g for g in rows]
+
             calibration = run_independent_cohort(config, safety, sampler, output, 'calibration',
                                                  count=args.calibration, budget=args.calibration*2, **common)
             scores = run_independent_scoring(calibration, detector)
-            thresholds = run_detection_calibration({NAME: [g.record(detector) for g in scores]}, output,
-                                                   alpha=args.alpha, unsafe_alpha=args.unsafe_alpha,
-                                                   safe_only=regime == 'clear')
-            del calibration, scores
-            print('Calibration frozen; generating independent test cohort', flush=True)
+            thresholds = {}
+            for n in counts:
+                local = bank_for(n)
+                records = {NAME: [g.record(local) for g in scores_for(scores, local)]}
+                for key in (key for key in configurations if key[0] == n):
+                    _, a, u = key
+                    target = path_for(*key)
+                    if grid_mode:
+                        target.mkdir()
+                        publish_record(target / 'bank_selection.json', {
+                            'safe_ids': local.safe.ids, 'unsafe_ids': () if local.unsafe is None else local.unsafe.ids,
+                            'reference_bank': '../reference_bank.npz', 'k_safe': ks, 'k_unsafe': ku,
+                            'anchors': n, 'alpha': a, 'unsafe_alpha': u})
+                    thresholds[key] = run_detection_calibration(records, target, alpha=a, unsafe_alpha=u,
+                                                                 safe_only=regime == 'clear')
+            del calibration, scores, records
+            print('All calibrations frozen; generating independent test cohort', flush=True)
             test = run_independent_cohort(config, safety, sampler, output, 'generalization_test',
                                           count=args.test, budget=args.test*2, **common)
             scored = run_independent_scoring(test, detector)
-            detection = run_detection_evaluation({NAME: [g.record(detector) for g in scored]}, thresholds,
-                                                  output, split='generalization_test')[0]
-            repair = run_independent_repair(scored, detector, thresholds[NAME], safety, output,
-                                            intervals=args.intervals)
+            runs = []
+            for n in counts:
+                local = bank_for(n)
+                local_scored = scores_for(scored, local)
+                records = {NAME: [g.record(local) for g in local_scored]}
+                for key in (key for key in configurations if key[0] == n):
+                    _, a, u = key
+                    target = path_for(*key)
+                    detection = run_detection_evaluation(records, thresholds[key], target,
+                                                          split='generalization_test')[0]
+                    repair = run_independent_repair(local_scored, local, thresholds[key][NAME], safety, target,
+                                                    intervals=args.intervals)
+                    runs.append({'anchors': n, 'alpha': a, 'unsafe_alpha': u, 'k_safe': ks, 'k_unsafe': ku,
+                                 'directory': str(target.relative_to(output)), 'detection': detection, 'repair': repair})
             model.assert_frozen()
             artifacts = {str(p.relative_to(output)): calculate_file_sha256(p) for p in sorted(output.rglob('*'))
                          if p.is_file() and p.name != 'status.json'}
-            result = {'detection': detection, 'repair': repair, 'artifacts': artifacts,
-                      'scope': f'independent {regime} primary draws; not closed-loop or repaired-output coverage'}
+            result = ({'runs': runs, 'development_grid': True} if grid_mode else
+                      {'detection': runs[0]['detection'], 'repair': runs[0]['repair']})
+            result.update(artifacts=artifacts,
+                          scope=f'independent {regime} primary draws; not closed-loop or repaired-output coverage')
+            if grid_mode:
+                result['scope'] += '; common development cohort, select externally and validate on a fresh seed'
             if obstacle_fault:
                 result['scope'] = 'synthetic obstacle-conditioning fault mixture; not natural model failure rates; ' + result['scope']
             publish_record(output / 'comparison.json', result)
@@ -200,13 +265,17 @@ def main(argv=None) -> int:
                         help='Separate physical populations; clear uses a safe-only detector')
     parser.add_argument('--obstacle-fault', action='store_true',
                         help='Controlled POC: central obstacles, 50%% independent SDF omission')
-    parser.add_argument('--anchors', type=int, default=100, help='Per-class reference quota')
+    for name, kind, default in (('anchors', int, 100), ('alpha', float, .05), ('unsafe-alpha', float, .05)):
+        axis = parser.add_mutually_exclusive_group()
+        axis.add_argument('--'+name, type=kind, default=default)
+        axis.add_argument('--'+name+'-grid', type=kind, nargs='+',
+                          help='Replace scalar with a Cartesian development grid axis')
     parser.add_argument('--reference-budget', type=int, default=2500)
     parser.add_argument('--calibration', type=int, default=300)
     parser.add_argument('--test', type=int, default=300)
-    parser.add_argument('--k', type=int, default=5, help='Context neighbours per class')
-    parser.add_argument('--alpha', type=float, default=.05)
-    parser.add_argument('--unsafe-alpha', type=float, default=.05)
+    parser.add_argument('--k', type=int, default=5, help='Default context neighbours for either class')
+    parser.add_argument('--k-safe', type=int, help='Override safe context neighbours')
+    parser.add_argument('--k-unsafe', type=int, help='Override unsafe context neighbours (obstacle only)')
     parser.add_argument('--intervals', type=int, default=10)
     parser.add_argument('--seed', type=int, default=20261210)
     parser.add_argument('--threads', type=int, default=2)

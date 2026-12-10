@@ -60,3 +60,16 @@ def test_context_retrieval_respects_lateral_endpoints(axis):
     result = run_context_scoring(query, np.zeros((1, 1)), safe, unsafe, 1)
     assert result.safe_indices == (1,)
     assert result.safe == 2.
+
+
+def test_asymmetric_knn_preserves_safe_repair_target_and_filters_unsafe():
+    safe = bank('s', [.1, .2, .3], [4., 2., 1.])
+    unsafe = bank('u', [.1, .2], [3., 0.])
+    result = run_context_scoring(np.zeros(8), np.zeros((1, 1)), safe, unsafe, 3, k_unsafe=1)
+    assert result.safe_indices == (0, 1, 2) and result.unsafe_indices == (0,)
+    assert result.safe == 1. and result.unsafe == 3. and result.nearest_safe == 2
+    repaired = run_context_scoring(np.zeros(8), np.ones((1, 1)), safe, unsafe, 3, k_unsafe=1)
+    assert repaired.safe_indices == result.safe_indices and repaired.unsafe_indices == result.unsafe_indices
+    assert repaired.safe == 0. and repaired.unsafe == 2.
+    with pytest.raises(ValueError, match='bank or context K'):
+        run_context_scoring(np.zeros(8), np.zeros((1, 1)), safe, unsafe, 3, k_unsafe=3)

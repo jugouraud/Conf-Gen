@@ -42,8 +42,9 @@ class LocalScores:
 
 
 def run_context_scoring(query: np.ndarray, signature: np.ndarray,
-                        safe: ClassBank, unsafe: ClassBank | None, k: int) -> LocalScores:
-    """K is per class, no correspondence. Stable bank order breaks ties.
+                        safe: ClassBank, unsafe: ClassBank | None, k: int, *,
+                        k_unsafe: int | None = None) -> LocalScores:
+    """K is safe-class size; unsafe defaults to K. Stable bank order breaks ties.
 
     Distances use the same min(Frobenius / sqrt(J)) score as the existing
     euclidean detector. No query label or generated XY enters retrieval.
@@ -55,15 +56,16 @@ def run_context_scoring(query: np.ndarray, signature: np.ndarray,
             or not np.isfinite(query).all() or not np.isfinite(signature).all()):
         raise ValueError('Invalid context or probe signature')
     selected, values, nearest = [], [], []
-    for bank in ((safe,) if unsafe is None else (safe, unsafe)):
+    sizes = ((safe, k),) if unsafe is None else ((safe, k), (unsafe, k if k_unsafe is None else k_unsafe))
+    for bank, count in sizes:
         n = len(bank.ids)
-        if (not 1 <= k <= n or len(bank.contexts) != n or len(set(bank.ids)) != n
+        if (not 1 <= count <= n or len(bank.contexts) != n or len(set(bank.ids)) != n
                 or bank.features.shape != (n, dimensions) or bank.signatures.shape != (n, *signature.shape)
                 or not np.isfinite(bank.features).all() or not np.isfinite(bank.signatures).all()):
             raise ValueError('Invalid independent bank or context K')
         context_distance = np.linalg.norm((bank.features-query)/CONTEXT_SCALES[:dimensions], axis=1)
-        indices = np.argsort(context_distance, kind='stable')[:k]
-        distances = np.linalg.norm((bank.signatures[indices]-signature).reshape(k, -1), axis=1) / np.sqrt(len(signature))
+        indices = np.argsort(context_distance, kind='stable')[:count]
+        distances = np.linalg.norm((bank.signatures[indices]-signature).reshape(count, -1), axis=1) / np.sqrt(len(signature))
         selected.append(tuple(map(int, indices)))
         values.append(float(aggregate_anchor_distances(distances, {'method': 'euclidean'})))
         nearest.append(int(indices[np.lexsort((indices, distances))[0]]))

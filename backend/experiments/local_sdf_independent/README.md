@@ -34,6 +34,42 @@ result, not an invitation to tune on the held-out test. Increase independent
 sampling budgets or revise scene ranges using development evidence, then rerun
 from fresh geometry streams (new seed). Do not reuse the final test for tuning.
 
+## Asymmetric KNN and optional development grid
+
+`--k` remains the fallback for either class (default 5). Override one or both
+with `--k-safe 10 --k-unsafe 1`; the safe neighbourhood also determines the
+repair target, and both sizes are used to check the steered signature.
+
+Replace any scalar axis with its grid counterpart, for example:
+
+```bash
+uv run python -m backend.experiments.local_sdf_independent.pipeline \
+  --training-dataset runs/continuous-data --checkpoint runs/continuous-model \
+  --sha256 TRUSTED_WEIGHTS_SHA256 --output runs/asymmetric-grid \
+  --obstacle-fault --anchors-grid 30 50 100 --k-safe 10 --k-unsafe 1 \
+  --alpha-grid .025 .05 --unsafe-alpha-grid .2 .5 .8 \
+  --reference-budget 3000 --calibration 300 --test 200 --seed 20261215
+```
+
+Scalar and grid forms of the same axis are mutually exclusive. Any grid flag
+activates the Cartesian product (at most 64 configurations); omitted axes use
+scalar values/defaults. All quotas must accommodate both K values. Clear mode
+allows safe alpha and anchor grids only, without an unsafe K override.
+
+Grid mode generates the largest reference bank once, uses nested first-eligible
+subsets with the existing safe scenario quotas, and freezes one common probe
+bank from the largest bank. All attempted reference geometries are reserved.
+Calibration and evaluation primaries, seeds and probe signatures are shared;
+all class thresholds are recalibrated before any evaluation draw. Each
+configuration runs the original minimum-strength repair once per flagged draw.
+The root `comparison.json` lists settings and metrics per configuration;
+`a<N>_s<alpha>_u<unsafe-alpha>/` contains that configuration's calibration,
+decisions, repairs and exact IDs into the shared root `reference_bank.npz`.
+A failed configuration fails the overall run; no silent cutoff relaxation.
+Grid results are development evidence, not final held-out performance: choose
+settings externally and validate a single frozen configuration on a fresh seed.
+A single run may use different probes/reference attempts from a grid subset.
+
 ## Controlled obstacle-omission POC (optional)
 
 Add `--obstacle-fault` to the command above and choose a fresh output path.
@@ -92,7 +128,7 @@ calibration/test must share the same fault mixture and scene distribution.
   and says nothing about physical safety of repaired outputs.
 - Context vector: [goal x (m), speed (m/s), road width (m), goal y (m), road-centre y (m),
   obstacle x (m), obstacle y (m), obstacle radius (m)]. Fixed scales
-  [1, .25, 1, 1, 1, 3, 1.1, .5]. Independently choose K nearest contexts per class
+  [1, .25, 1, 1, 1, 3, 1.1, .5]. Independently choose K_safe and K_unsafe nearest contexts
   by scaled Euclidean distance, ties by bank order. Within each subset use the
   existing minimum Frobenius signature distance divided by sqrt(J). Signatures
   are conditional-minus-NULL drift on the same fixed (J,D) probes for all rows.
@@ -130,6 +166,7 @@ Run relevant checks:
 
 ```bash
 uv run pytest tests/unit/test_local_sdf_independent_scoring.py \
+  tests/unit/test_local_sdf_independent_grid.py \
   tests/unit/test_local_sdf_independent_cohort.py \
   tests/unit/test_local_sdf_wide_detour.py \
   tests/unit/test_local_sdf_safety.py \
