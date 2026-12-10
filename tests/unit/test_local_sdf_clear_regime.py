@@ -11,12 +11,12 @@ from backend.experiments.local_sdf_repair.repair_field import accepts
 
 def test_clear_bank_scores_only_safe_and_rejects_obstacle_query():
     bank = ClassBank(('a', 'b', 'c'), (None,)*3,
-                     np.array([[8., 1., 5.], [9., 1., 5.], [10., 1., 5.]]),
+                     np.array([[8., 1., 5., 0., 0.], [9., 1., 5., 0., 0.], [10., 1., 5., 0., 0.]]),
                      np.array([[[0.]], [[1.]], [[2.]]]))
-    score = run_context_scoring(np.array([8., 1., 5.]), np.array([[.5]]), bank, None, 1)
+    score = run_context_scoring(np.array([8., 1., 5., 0., 0.]), np.array([[.5]]), bank, None, 1)
     assert score.safe == .5 and score.unsafe is None and score.unsafe_indices == ()
     with pytest.raises(ValueError):
-        run_context_scoring(np.zeros(6), np.array([[.5]]), bank, None, 1)
+        run_context_scoring(np.zeros(8), np.array([[.5]]), bank, None, 1)
 
 
 def test_safe_only_threshold_and_decisions(tmp_path):

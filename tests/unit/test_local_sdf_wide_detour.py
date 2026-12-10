@@ -72,6 +72,35 @@ def test_wide_dataset_roundtrip_and_split_contract(tmp_path):
             np.testing.assert_allclose(data["states"][:, :, 1], 0., atol=1e-10)
 
 
+def test_flexible_endpoint_dataset_roundtrip(tmp_path):
+    cfg = wide_config()
+    cfg = replace(cfg, dataset=replace(cfg.dataset, start_offset=.5, goal_offset=.5,
+                                       train_groups_per_scenario=1,
+                                       validation_groups_per_scenario=1, test_groups_per_scenario=1))
+    root = tmp_path / "flexible"
+    report = run_local_dataset_generation(cfg, root)
+    assert report["geometry_count"] == 6 and report["target_count"] == 24
+    _, frozen = read_local_metadata(root)
+    assert frozen.dataset.start_offset == frozen.dataset.goal_offset == .5
+    goals, centers = [], []
+    for row in read_scene_manifest(root, frozen):
+        data = read_local_scene(root, row, frozen)
+        low, high = data["polygon"][:, 1].min(), data["polygon"][:, 1].max()
+        center = (low+high)/2
+        goals.append(data["goal"][1])
+        centers.append(center)
+        assert abs(center) <= .5 + 1e-9
+        assert abs(data["goal"][1] - center) <= .5 + 1e-9
+        np.testing.assert_allclose(data["states"][:, 0, :2], 0., atol=1e-10)
+        np.testing.assert_allclose(data["states"][:, -1, :2],
+                                   np.tile(data["goal"], (row["references"], 1)), atol=1e-7)
+        assert np.min(data["clearance"]) >= .35
+    assert min(goals) < 0 < max(goals)
+    assert min(centers) < 0 < max(centers)
+    with pytest.raises(ValueError, match="endpoint offsets"):
+        replace(cfg.dataset, goal_offset=3.)
+
+
 def test_wide_policy_does_not_fall_back_to_direct_or_small_detours():
     cfg = wide_config()
     rng = np.random.default_rng(4)

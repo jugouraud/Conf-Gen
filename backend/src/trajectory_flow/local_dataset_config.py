@@ -78,10 +78,13 @@ class DatasetSettings:
             raise ValueError("Invalid diversity/progress constraint")
         if self.experiment_mode == "wide_detour" and (
                 self.curvature != (0., 0.) or self.width_variation != 0
-                or self.start_offset != 0 or self.heading_offset != 0 or self.goal_offset != 0
+                or self.heading_offset != 0
                 or self.extra_obstacles != 0 or self.detour_radius_scale != 1
                 or self.candidates_per_side < self.references_per_scene):
-            raise ValueError("Wide-detour mode requires straight aligned single-obstacle scenes and adequate candidates")
+            raise ValueError("Wide-detour mode requires straight roads, zero heading offset and adequate single-obstacle candidates")
+        if self.experiment_mode == "wide_detour" and max(self.start_offset, self.goal_offset) > (
+                self.track_width[0] / 2 - 0.25 - self.clearance):
+            raise ValueError("Wide-detour endpoint offsets exceed usable road half-width")
 
     @property
     def scenarios(self) -> tuple[str, ...]:

@@ -131,7 +131,7 @@ def run_independent_poc(args: argparse.Namespace) -> dict:
             if getattr(model.architecture, 'boundary_mode', None) == 'continuous':
                 sources.append('backend/src/trajectory_flow/continuous_local_sdf.py')
             publish_record(output / 'experiment.json', {
-                'schema': 'local-sdf-independent-poc-v1', 'base_commit': '568f51db80b0836a5b45ea6fb73c22c3bb4f50e0',
+                'schema': 'local-sdf-independent-poc-v2', 'base_commit': 'ed0e497c5e376b2ace457aca77acffbaa669ff82',
                 'settings': {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()},
                 'nominal_config': asdict(config), 'safety': asdict(safety), 'model_revision': model.revision,
                 'architecture': asdict(model.architecture), 'weights_sha256': args.sha256,
@@ -142,13 +142,14 @@ def run_independent_poc(args: argparse.Namespace) -> dict:
                 'obstacle_distribution': {
                     'x_fraction': FAULT_X_FRACTION if obstacle_fault else OBSTACLE_X_FRACTION,
                     'y_m': FAULT_Y_M if obstacle_fault else OBSTACLE_Y_M,
+                    'y_reference': 'road_center',
                     'radius_m': FAULT_RADIUS_M if obstacle_fault else OBSTACLE_RADIUS_M},
                 'conditioning_fault': {'mode': 'obstacle_omission' if obstacle_fault else 'none',
                                        'probability': .5 if obstacle_fault else 0.,
                                        'physical_scene': 'unchanged; retrieval and validation use real geometry'},
-                'context_features': (['goal_x_m', 'speed_mps', 'road_width_m'] +
+                'context_features': (['goal_x_m', 'speed_mps', 'road_width_m', 'goal_y_m', 'road_center_y_m'] +
                                      ([] if regime == 'clear' else ['obstacle_x_m', 'obstacle_y_m', 'radius_m'])),
-                'context_scales': CONTEXT_SCALES[:3 if regime == 'clear' else 6].tolist(),
+                'context_scales': CONTEXT_SCALES[:5 if regime == 'clear' else 8].tolist(),
                 'score': 'minimum Frobenius / sqrt(J) within each available class context KNN',
                 'split_policy': 'independent RNG streams; all attempted geometry IDs reserved; one draw per geometry',
                 'repair_policy': ('nearest safe signature in context subset; minimum, .75, .8, .9 and 1.0 constant mixed strengths; '

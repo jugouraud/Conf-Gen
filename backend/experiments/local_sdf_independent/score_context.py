@@ -7,16 +7,18 @@ import numpy as np
 from backend.src.codre.score_anchor_distances import aggregate_anchor_distances
 
 # metres, m/s: fixed engineering scales, not fitted on calibration or test.
-# Goal y is identically zero in the aligned wide-detour preset.
-CONTEXT_SCALES = np.array([1., .25, 1., 3., 1.1, .5])
+# Goal and road-centre y are in the current ego frame; scale both in metres.
+CONTEXT_SCALES = np.array([1., .25, 1., 1., 1., 3., 1.1, .5])
 CONTEXT_SCALES.setflags(write=False)
 
 
 def context_features(scene) -> np.ndarray:
-    """Aligned road features, followed by circle features only if present."""
-    if scene.circles.shape not in ((0, 3), (1, 3)) or abs(scene.goal[1]) > 1e-7:
-        raise ValueError('Expected zero or one obstacle and an aligned straight road')
-    value = np.r_[scene.goal[0], scene.speed, np.ptp(scene.polygon[:, 1]), scene.circles.ravel()]
+    """Straight-road features, followed by circle features only if present."""
+    if scene.circles.shape not in ((0, 3), (1, 3)):
+        raise ValueError('Expected zero or one obstacle')
+    low, high = scene.polygon[:, 1].min(), scene.polygon[:, 1].max()
+    value = np.r_[scene.goal[0], scene.speed, high-low, scene.goal[1],
+                  (low+high)/2, scene.circles.ravel()]
     if not np.isfinite(value).all():
         raise ValueError('Nonfinite geometric context')
     return value
@@ -26,7 +28,7 @@ def context_features(scene) -> np.ndarray:
 class ClassBank:
     ids: tuple[str, ...]
     contexts: tuple
-    features: np.ndarray  # (N, 6), physical units
+    features: np.ndarray  # (N, 5) clear or (N, 8) obstacle, physical units
     signatures: np.ndarray  # (N, J, D), fixed probes
 
 
@@ -48,7 +50,7 @@ def run_context_scoring(query: np.ndarray, signature: np.ndarray,
     """
     query = np.asarray(query, dtype=float)
     signature = np.asarray(signature, dtype=float)
-    dimensions = 3 if unsafe is None else 6
+    dimensions = 5 if unsafe is None else 8
     if (query.shape != (dimensions,) or signature.ndim != 2 or not signature.size
             or not np.isfinite(query).all() or not np.isfinite(signature).all()):
         raise ValueError('Invalid context or probe signature')

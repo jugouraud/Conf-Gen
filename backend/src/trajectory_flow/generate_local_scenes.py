@@ -154,9 +154,13 @@ def run_local_scene_generation(rng: np.random.Generator, scenario: str, settings
     # Keep the sampled pose inside the road after the configured vehicle
     # footprint and clearance margin (the local-SDF vehicle radius is 0.25 m).
     usable_half_width = max(0.0, width / 2 - 0.25 - settings.clearance)
-    start = np.array([0., 0. if wide else rng.uniform(-usable_half_width, usable_half_width)])
+    start_limit = min(settings.start_offset, usable_half_width) if wide else usable_half_width
+    goal_limit = min(settings.goal_offset, usable_half_width) if wide else usable_half_width
+    # Zero offsets retain the aligned preset RNG stream and geometry families.
+    start_y = rng.uniform(-start_limit, start_limit) if start_limit or not wide else 0.
+    start = np.array([0., start_y])
     heading = rng.uniform(-settings.heading_offset, settings.heading_offset)
-    goal_offset = 0. if wide else rng.uniform(-usable_half_width, usable_half_width)
+    goal_offset = rng.uniform(-goal_limit, goal_limit) if goal_limit or not wide else 0.
     goal = np.array([length, 0.5 * curvature * length**2 + goal_offset])
     # Canonical road -> random absolute pose -> vehicle-centred frame.
     yaw = rng.uniform(-np.pi, np.pi)

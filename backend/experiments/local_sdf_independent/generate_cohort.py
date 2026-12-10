@@ -44,8 +44,12 @@ def anchor_label(g: Generation, safety) -> str | None:
     if not report['dynamic_feasible'] or g.path is None or g.diagnostics is None:
         return None
     clear = len(g.scene.circles) == 0
+    # Measure obstacle detours relative to the endpoint-conditioned nominal
+    # lateral spline, not the ego x-axis (which may not contain the goal).
+    u = np.linspace(0., 1., len(g.path))
+    nominal_y = g.scene.goal[1] * (10*u**3 - 15*u**4 + 6*u**5)
     if (report['label'] == 'safe' and report['clearance_lower_m'] >= safety.safe_margin
-            and (clear or np.max(np.abs(g.path[:, 1])) >= safety.minimum_safe_detour_m)):
+            and (clear or np.max(np.abs(g.path[:, 1] - nominal_y)) >= safety.minimum_safe_detour_m)):
         return 'safe'
     if clear:
         return None  # No artificial obstacle-free unsafe references.
@@ -97,11 +101,11 @@ def run_independent_cohort(config, safety, sampler, output: Path, split: str, *,
             duplicate += 1
             continue
         used_geometries.add(scene.geometry_id)
-        # Straight, aligned roads from the wide-detour preset. Both visibility
-        # states use the same physical obstacle distribution.
+        # Both visibility states share the same road-relative obstacle law.
         if regime == 'obstacle':
+            road_y = (scene.polygon[:, 1].min() + scene.polygon[:, 1].max()) / 2
             circle = np.array([[scene.goal[0] * scene_rng.uniform(*x_range),
-                                scene_rng.uniform(*y_range),
+                                road_y + scene_rng.uniform(*y_range),
                                 scene_rng.uniform(*r_range)]])
             scene = replace(scene, circles=circle)
         hidden = obstacle_fault and bool(fault_rng.integers(2))

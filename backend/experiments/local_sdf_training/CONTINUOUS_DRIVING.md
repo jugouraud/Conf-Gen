@@ -64,13 +64,34 @@ Use the same obstacle configuration and seed for the legacy model baseline
 on the same dataset, in a fresh output directory, and use its own trusted
 SHA. The obstacle fault mixture is controlled synthetic conditioning omission;
 physical context retrieval and validation still see the real obstacle.
-Clear context KNN uses goal x, speed, road width. The clear safe bank includes
+Clear context KNN uses goal x, speed, road width, goal y and road-centre y. The clear safe bank includes
 feasible original model draws with sufficient clearance, with no minimum
 detour; unsafe clear test outcomes are still retained. Clear calibration is
 safe-only, with its own alpha and threshold (at .01 at least 99 resolved safe
 calibration draws for a finite rank). No unsafe cutoff or coverage exists in
 that regime. Fixed probes cannot distinguish seed-only failures at identical
 conditioning. This is not repaired-output conformal coverage.
+
+## Flexible lateral endpoints (opt-in)
+
+Use `flexible_endpoints.toml` instead of `wide_detour.toml` in the dataset
+command and choose fresh output directories for every stage. The preset
+samples independent start and goal offsets uniformly in [-0.5, 0.5] m
+relative to the straight road centre. In ego coordinates the start is always
+(0, 0), the road centre is shifted, and goal y can reach +/-1 m. Initial
+heading/steering and all physical validation requirements stay unchanged.
+The direct clear reference uses the existing quintic lateral transition;
+obstacle references retain the existing wide-detour amplitude policy.
+The geometry family remains road-based so mirrored siblings cannot cross splits.
+
+Train a fresh continuous checkpoint on the new dataset. Regenerate probes,
+reference banks, calibration cutoffs and test cohorts, not just the trajectories.
+Independent context KNN now includes goal y and road-centre y (each scaled by
+1 m); clear and obstacle feature vectors have 5 and 8 entries respectively.
+Obstacle sampling uses the same offset law relative to road centre; the safe
+anchor detour is measured relative to the quintic lateral endpoint transition.
+Aligned presets retain zero endpoint offsets. Do not compare thresholds from
+different feature schemas or reuse old checkpoints after source changes.
 
 ## Steering comparison
 
