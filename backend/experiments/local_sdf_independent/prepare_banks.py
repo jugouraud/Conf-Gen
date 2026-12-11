@@ -4,6 +4,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
+import torch
 
 from backend.experiments.local_sdf_detection.prepare_detection import (
     probe_signature,
@@ -13,14 +14,23 @@ from backend.experiments.local_sdf_independent.score_context import (
     ClassBank,
     context_features,
     run_context_scoring,
-    sdf_context_features,
 )
+from backend.src.trajectory_flow.generate_local_scenes import rasterize_sdf
 from backend.src.trajectory_flow.local_sdf_model import make_local_context
 
 
-def retrieval_features(scene, config, mode: str) -> np.ndarray:
+def retrieval_features(scene, config, mode: str, model) -> np.ndarray:
     if mode == 'sdf':
-        return sdf_context_features(scene, config.grid)
+        # Preserve physical information access: reconstruct the full SDF even
+        # when the generation/signature context has an omitted obstacle.
+        physical = make_local_context(scene.geometry_id, scene.goal, scene.speed,
+                                      rasterize_sdf(scene, config.grid), config.grid,
+                                      config.dataset.horizon, config.dataset.dt)
+        with torch.inference_mode():
+            value = model.scene_embedding([physical])[0].cpu().numpy().astype(float)
+        if value.shape != (model.architecture.context_width,) or not np.isfinite(value).all():
+            raise ValueError('Invalid learned scene embedding')
+        return value
     if mode != 'handcrafted':
         raise ValueError('Unknown context mode')
     return context_features(scene, curved=config.dataset.curvature != (0., 0.),
@@ -48,7 +58,7 @@ class IndependentDetector:
         return probe_signature(self.model, context, self.states, self.times)
 
     def features(self, generation) -> np.ndarray:
-        return retrieval_features(generation.scene, self.config, self.context_mode)
+        return retrieval_features(generation.scene, self.config, self.context_mode, self.model)
 
     def score(self, generation, signature):
         return run_context_scoring(self.features(generation), signature, self.safe, self.unsafe,
@@ -63,7 +73,7 @@ class IndependentDetector:
         def convert(bank):
             if bank is None:
                 return None
-            features = np.stack([retrieval_features(scenes[key], self.config, mode) for key in bank.ids])
+            features = np.stack([retrieval_features(scenes[key], self.config, mode, self.model) for key in bank.ids])
             features.setflags(write=False)
             return replace(bank, features=features)
 
@@ -124,7 +134,7 @@ def run_prepare_independent_banks(references, config, model, safety, output: Pat
     banks = {}
     for label, rows in groups.items():
         contexts = tuple(map(context, rows))
-        features = np.stack([retrieval_features(g.scene, config, context_mode) for g in rows])
+        features = np.stack([retrieval_features(g.scene, config, context_mode, model) for g in rows])
         signatures = np.stack([probe_signature(model, c, states, times) for c in contexts])
         features.setflags(write=False)
         signatures.setflags(write=False)

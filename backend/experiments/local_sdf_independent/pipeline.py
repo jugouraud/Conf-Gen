@@ -39,8 +39,6 @@ from backend.experiments.local_sdf_independent.score_context import (
     CONTEXT_MODES,
     CONTEXT_SCALES,
     CURVED_CONTEXT_SCALES,
-    SDF_SCALE_M,
-    SDF_STATE_SCALES,
     VARIABLE_CONTEXT_SCALES,
 )
 from backend.experiments.local_sdf_safety.safety_dataset_config import SafetySettings
@@ -123,16 +121,12 @@ def run_independent_poc(args: argparse.Namespace) -> dict:
         context_names.append('road_sweep_inv_m')
     if regime == 'obstacle':
         context_names.extend(['obstacle_x_m', 'obstacle_y_m', 'radius_m'])
-    cells = config.grid.rows * config.grid.cols
-    if 'sdf' in modes and 2*max_anchors*(3+cells) > 8_000_000:
-        raise ValueError('SDF reference feature budget exceeded')
     feature_schemas = {
         'handcrafted': {'names': context_names, 'scales': scales[:len(context_names)].tolist(),
                         'representation': 'physical_units'},
-        'sdf': {'names': ['goal_x_m', 'goal_y_m', 'speed_mps', 'physical_sdf_m'],
-                'state_scales': SDF_STATE_SCALES.tolist(), 'sdf_scale_m': SDF_SCALE_M,
-                'raster_shape': [config.grid.rows, config.grid.cols], 'flatten_order': 'C',
-                'representation': 'normalized_state_and_rms_sdf', 'dimensions': 3+cells},
+        'sdf': {'representation': 'frozen_full_scene_embedding',
+                'distance': 'euclidean', 'input': 'goal_state_and_physical_sdf',
+                'raster_shape': [config.grid.rows, config.grid.cols]},
     }
     feature_files = {mode: ('reference_bank.npz' if mode == modes[0] else f'context_features_{mode}.npz')
                      for mode in modes}
@@ -187,8 +181,9 @@ def run_independent_poc(args: argparse.Namespace) -> dict:
                 'sample_local_references', 'sample', 'train')]
             sources += ['backend/src/expert/config.py', 'backend/src/expert/storage.py', 'backend/src/common/storage.py']
             sources.append('backend/src/trajectory_flow/continuous_local_sdf.py')
+            feature_schemas['sdf']['dimensions'] = model.architecture.context_width
             publish_record(output / 'experiment.json', {
-                'schema': 'local-sdf-independent-poc-v7', 'base_commit': '8434e9e9124e7366023f28acf11a25dc954687b2',
+                'schema': 'local-sdf-independent-poc-v8', 'base_commit': 'cc4e8998cece3224ddf8511b0dcc25e67b182fe3',
                 'settings': {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()},
                 'grid_mode': grid_mode, 'k_safe': ks, 'k_unsafe': ku,
                 'configurations': configurations, 'max_reference_quota': max_anchors,

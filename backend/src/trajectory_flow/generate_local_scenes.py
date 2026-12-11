@@ -179,6 +179,13 @@ def run_local_scene_generation(rng: np.random.Generator, scenario: str, settings
                  if scenario != "clear" or curved_clear else 0.)
     # Straight, left/right bends and optionally left-right/right-left S-bends.
     turn = int(rng.integers(-2, 3) if settings.include_s_bends else rng.integers(-1, 2))
+    if settings.max_turn_angle_deg and turn:
+        # Peak |dy/dx| on [0,L]: |k|*L for a parabola, |k|*L/4 for q=-k.
+        # Sample the angle, not its tangent, uniformly above the old maximum.
+        factor = length / (4 if abs(turn) == 2 else 1)
+        lower = np.arctan(settings.curvature[1]*factor)
+        angle = rng.uniform(lower, np.deg2rad(settings.max_turn_angle_deg))
+        curvature = np.tan(angle) / factor
     curvature = int(np.sign(turn)) * abs(curvature)
     sweep = -curvature if abs(turn) == 2 else 0.
     width = rng.uniform(*settings.track_width)

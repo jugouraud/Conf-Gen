@@ -10,7 +10,11 @@ from torch import nn
 
 from backend.src.control.contracts import Context
 from backend.src.trajectory_flow.generate_local_scenes import Grid
-from backend.src.trajectory_flow.model import FlowArchitecture, TrajectoryFlowModel, ego_features
+from backend.src.trajectory_flow.model import (
+    FlowArchitecture,
+    TrajectoryFlowModel,
+    ego_features,
+)
 from backend.src.trajectory_flow.representation import SplineRepresentation
 
 NOMINAL_GUIDANCE = {"nominal": {"side": 0, "speed_scale": 1.0, "obstacle_index": 0}}
@@ -110,14 +114,21 @@ class SDFTrajectoryFlowModel(TrajectoryFlowModel):
             raise ValueError("Context grid differs from frozen SDF model geometry")
         return obs
 
-    def _embedded_condition(self, contexts: Sequence[Context], names: Sequence[str]):
-        if len(contexts) != len(names) or not len(contexts) or any(name != "nominal" for name in names):
-            raise ValueError("Expected a nonempty nominal context batch")
+    def scene_embedding(self, contexts: Sequence[Context]) -> torch.Tensor:
+        """Full learned scene conditioning, shared by drift and context retrieval."""
+        if not len(contexts):
+            raise ValueError("Expected a nonempty context batch")
         encoded = [self.encode(c) for c in contexts]
         ego = self.target_mean.new_tensor(np.stack([ego_features(c) for c in encoded]))
         ego = (ego - self.ego_mean) / self.ego_scale
         sdf = self.target_mean.new_tensor(np.stack([c.sdf for c in encoded])).flatten(1)
         pooled = self.sdf_net(sdf / self.architecture.grid.clip)
+        return self.scene_net(torch.cat((ego, pooled), dim=-1))
+
+    def _embedded_condition(self, contexts: Sequence[Context], names: Sequence[str]):
+        if len(contexts) != len(names) or not len(contexts) or any(name != "nominal" for name in names):
+            raise ValueError("Expected a nonempty nominal context batch")
+        scene = self.scene_embedding(contexts)
         # The fixed catalogue descriptor is constant, not a behaviour or safety label.
         guide = self.target_mean.new_tensor([0., 1., 0., 0., 0.]).expand(len(contexts), -1)
-        return self.scene_net(torch.cat((ego, pooled), dim=-1)), self.guidance_net(guide)
+        return scene, self.guidance_net(guide)

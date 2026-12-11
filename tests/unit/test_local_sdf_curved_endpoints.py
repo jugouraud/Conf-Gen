@@ -12,7 +12,9 @@ from backend.experiments.local_sdf_independent.score_context import (
     context_features,
     run_context_scoring,
 )
-from backend.src.trajectory_flow.format_local_dataset import run_local_dataset_generation
+from backend.src.trajectory_flow.format_local_dataset import (
+    run_local_dataset_generation,
+)
 from backend.src.trajectory_flow.generate_local_scenes import (
     rasterize_sdf,
     run_local_scene_generation,
@@ -20,8 +22,15 @@ from backend.src.trajectory_flow.generate_local_scenes import (
     wide_road_shape,
 )
 from backend.src.trajectory_flow.local_dataset_config import LocalDatasetConfig
-from backend.src.trajectory_flow.read_local_dataset import read_local_metadata, read_local_scene, read_scene_manifest
-from backend.src.trajectory_flow.sample_local_references import build_reference_spline, nominal_lateral
+from backend.src.trajectory_flow.read_local_dataset import (
+    read_local_metadata,
+    read_local_scene,
+    read_scene_manifest,
+)
+from backend.src.trajectory_flow.sample_local_references import (
+    build_reference_spline,
+    nominal_lateral,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -171,3 +180,32 @@ def test_s_bend_reference_and_context_separate_same_endpoints():
     assert run_context_scoring(query, np.zeros((1, 1)), bank, None, 1).safe_indices == (1,)
     with pytest.raises(ValueError, match='S-bends'):
         replace(settings, curvature=(0., 0.))
+
+
+@pytest.mark.parametrize('scenario', ['clear', 'detour', 'nonblocking'])
+def test_sharp_turn_angle_range_and_grid(scenario):
+    with (ROOT / 'backend/experiments/local_sdf_training/sharp_bends_45.toml').open('rb') as stream:
+        cfg = LocalDatasetConfig.from_record(tomllib.load(stream))
+    rng = np.random.default_rng(19)
+    types, fractions = set(), []
+    for _ in range(60):
+        scene = run_local_scene_generation(rng, scenario, cfg.dataset, 1)
+        _, _, k, q = wide_road_shape(scene.polygon)
+        types.add((np.sign(k), np.sign(q)))
+        length = scene.goal[0]
+        x = np.linspace(0., length, 101)
+        angle = np.degrees(np.arctan(np.max(np.abs(k*x + q*x*x/length))))
+        if k:
+            lower = np.degrees(np.arctan(.03*length/(4 if q else 1)))
+            assert lower-1e-8 <= angle <= 45.+1e-8
+            fractions.append((angle-lower)/(45.-lower))
+        else:
+            assert angle == 0.
+        assert cfg.grid.y_min <= scene.polygon[:, 1].min() <= scene.polygon[:, 1].max() <= cfg.grid.y_max
+        assert rasterize_sdf(scene, cfg.grid).shape == (89, 65)
+    assert types == {(0., 0.), (-1., 0.), (1., 0.), (-1., 1.), (1., -1.)}
+    assert min(fractions) < .15 and max(fractions) > .85
+    with pytest.raises(ValueError, match='Turn-angle'):
+        replace(cfg.dataset, max_turn_angle_deg=46.)
+    with pytest.raises(ValueError, match='Turn-angle'):
+        replace(cfg.dataset, max_turn_angle_deg=1.)

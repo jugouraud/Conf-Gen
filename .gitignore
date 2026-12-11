@@ -63,6 +63,7 @@ htmlcov/
 # Keep the opt-in wide-detour experiment presets and instructions reviewable.
 !/backend/experiments/local_sdf_training/wide_detour.toml
 !/backend/experiments/local_sdf_training/flexible_endpoints.toml
+!/backend/experiments/local_sdf_training/sharp_bends_45.toml
 !/backend/experiments/local_sdf_safety/wide_detour.toml
 !/backend/experiments/local_sdf_training/WIDE_DETOUR.md
 runs/

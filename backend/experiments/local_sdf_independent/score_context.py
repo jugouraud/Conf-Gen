@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from backend.src.codre.score_anchor_distances import aggregate_anchor_distances
-from backend.src.trajectory_flow.generate_local_scenes import Grid, rasterize_sdf, wide_road_shape
+from backend.src.trajectory_flow.generate_local_scenes import wide_road_shape
 
 # Fixed engineering scales, not fitted on calibration or test.
 CONTEXT_SCALES = np.array([1., .25, 1., 1., 1., 3., 1.1, .5])
@@ -15,27 +15,6 @@ CURVED_CONTEXT_SCALES.setflags(write=False)
 VARIABLE_CONTEXT_SCALES = np.insert(CURVED_CONTEXT_SCALES, 6, .025)
 VARIABLE_CONTEXT_SCALES.setflags(write=False)
 CONTEXT_MODES = ('handcrafted', 'sdf')
-# Goal x/y and speed scales match the handcrafted method; SDF scale is 1 metre.
-SDF_STATE_SCALES = np.array([1., 1., .25])
-SDF_STATE_SCALES.setflags(write=False)
-SDF_SCALE_M = 1.
-
-
-def sdf_context_features(scene, grid: Grid) -> np.ndarray:
-    """Normalized goal, speed and full physical SDF; row-major ego-frame cells.
-
-    Initial position, heading and steering are fixed at zero in this experiment.
-    RMS scaling gives the entire raster one distance contribution in metres.
-    The physical scene, not the potentially omitted model raster, is used.
-    """
-    sdf = rasterize_sdf(scene, grid)
-    if sdf.shape != (grid.rows, grid.cols):
-        raise ValueError('Invalid physical SDF shape')
-    state = np.r_[scene.goal, scene.speed] / SDF_STATE_SCALES
-    value = np.r_[state, sdf.astype(float).ravel() / (SDF_SCALE_M * np.sqrt(sdf.size))]
-    if not np.isfinite(value).all():
-        raise ValueError('Nonfinite SDF context')
-    return value
 
 
 def context_features(scene, *, curved: bool = False, variable: bool = False) -> np.ndarray:
@@ -62,7 +41,7 @@ def context_features(scene, *, curved: bool = False, variable: bool = False) -> 
 class ClassBank:
     ids: tuple[str, ...]
     contexts: tuple
-    features: np.ndarray  # handcrafted physical units or normalized SDF context
+    features: np.ndarray  # handcrafted physical units or learned scene embedding
     signatures: np.ndarray  # (N, J, D), fixed probes
 
 
@@ -86,11 +65,11 @@ def run_context_scoring(query: np.ndarray, signature: np.ndarray,
     query = np.asarray(query, dtype=float)
     signature = np.asarray(signature, dtype=float)
     if context_mode == 'sdf':
-        # SDF features are normalized at construction, with identical shapes
-        # for clear/obstacle regimes. Grid has at least 3 x 3 cells.
+        # The frozen scene encoder defines a common embedding for both classes.
+        # FlowArchitecture requires context_width >= 8.
         dimensions = query.size
-        if dimensions < 12:
-            raise ValueError('Invalid SDF context dimension')
+        if dimensions < 8:
+            raise ValueError('Invalid scene embedding dimension')
         scales = np.ones(dimensions)
     elif context_mode == 'handcrafted':
         base_dimensions = 5 if unsafe is None else 8

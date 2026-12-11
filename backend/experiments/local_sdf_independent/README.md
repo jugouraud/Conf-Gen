@@ -59,10 +59,11 @@ in total); omitted axes use scalar defaults. All quotas must accommodate both K
 values. Clear mode allows safe alpha, anchor and context grids only.
 Use `--context handcrafted` (default), `--context sdf`, or
 `--context-grid handcrafted sdf` to compare representations on shared draws.
-SDF mode uses goal x/y (1 m scales), initial speed (.25 m/s scale), and the
-full physical ego-frame SDF (RMS / 1 m); initial position, heading and steering
-are fixed. Both representations retain the physical scene information even
-under obstacle omission, while probe signatures use the observed model SDF.
+SDF mode now uses the frozen model's full learned scene embedding (goal,
+state and physical SDF), with Euclidean distance. It replaces raw raster RMS
+retrieval from schema v7; v8 receipts distinguish the representations.
+Both modes retain physical scene information even under obstacle omission,
+while probe signatures use the observed model SDF.
 
 Grid mode generates the largest reference bank once, uses nested first-eligible
 subsets with the existing safe scenario quotas, and freezes one common probe

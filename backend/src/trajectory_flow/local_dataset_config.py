@@ -41,6 +41,7 @@ class DatasetSettings:
     experiment_mode: str = "efficient"
     include_nonblocking: bool = False
     include_s_bends: bool = False
+    max_turn_angle_deg: float = 0.  # opt-in peak road tangent deflection
 
     def __post_init__(self) -> None:
         if type(self.include_nonblocking) is not bool or (
@@ -86,6 +87,12 @@ class DatasetSettings:
             raise ValueError("Invalid diversity/progress constraint")
         if self.include_s_bends and self.curvature == (0., 0.):
             raise ValueError("S-bends require a positive bend range")
+        angle = self.max_turn_angle_deg
+        if (isinstance(angle, bool) or not isinstance(angle, (int, float))
+                or not np.isfinite(angle) or not 0 <= angle <= 45
+                or (angle and (not self.include_s_bends or angle < np.degrees(
+                    np.arctan(self.curvature[1]*self.goal_distance[1]))))):
+            raise ValueError("Turn-angle extension requires S-bends and a cap from the old maximum to 45 degrees")
         if self.experiment_mode == "wide_detour" and (
                 self.curvature[1] > 0.03 or self.width_variation != 0
                 or self.heading_offset != 0

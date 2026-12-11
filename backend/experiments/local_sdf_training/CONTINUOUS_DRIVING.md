@@ -156,14 +156,28 @@ responsible for actual clearance. The reference basis adds the cubic term
 and retains initial zero heading/steering, endpoint XY and coefficient shape.
 The polygon supplies both coefficients; no new model token or latent dimension.
 The handcrafted KNN vector adds q at index 6 (scale .025 / m); clear/obstacle
-dimensions are 7/10. The alternative `--context sdf` uses only goal x/y,
-initial speed and the complete physical ego-frame SDF (start position,
-heading and steering are fixed at zero). Flatten in row-major order and use
-scaled Euclidean distance: goal scales 1 m, speed .25 m/s, raster RMS / 1 m.
-The 49 x 65 grid gives 3188 features. These scales are fixed engineering choices.
+dimensions are 7/10. The alternative `--context sdf` uses the full learned
+scene embedding from the frozen model (goal, initial state and physical SDF),
+not the raw raster. Euclidean retrieval uses all `context_width` coordinates
+(128 in the continuous training preset), with no extra feature scaling.
+The generator uses exactly the same scene encoder; its raster can differ
+under the controlled obstacle-omission fault.
 Both modes retrieve using the physical scene, including omitted obstacles;
 model signatures/anchor contexts still use the observed (possibly faulted)
 SDF. The comparison isolates the representation, not information access.
+
+### Sharper turns up to 45 degrees
+
+Use `sharp_bends_45.toml` instead of the previous variable preset. This
+opt-in law keeps the five shape probabilities and samples each nonstraight
+shape's peak tangent angle uniformly between its previous maximum and 45
+degrees, conditional on L. The old maxima are atan(.03*L) for parabolas
+and atan(.03*L/4) for S-bends. The cap concerns the tangent relative to the
+initial road direction on [0,L], not vehicle steering or integrated turning.
+The straight component is unchanged. Feasibility filtering can bias the
+retained angle distribution; inspect the actual retained geometry mix.
+Lateral raster bounds expand to [-11,11] m with the same .25 m spacing;
+train a fresh checkpoint for that grid. No vehicle limits are relaxed.
 
 Run the existing geometry/dataset and independent checks above plus
 `uv run pytest tests/unit/test_local_sdf_independent_sdf_context.py`.
@@ -172,25 +186,27 @@ only the retrieval representation, e.g.:
 
 ```sh
 uv run python -m backend.experiments.local_sdf_training.generate_dataset \
-  --config backend/experiments/local_sdf_training/variable_curvature.toml \
-  --output runs/variable-data
+  --config backend/experiments/local_sdf_training/sharp_bends_45.toml \
+  --output runs/sharp45-data
 uv run python -m backend.experiments.local_sdf_training.train_model \
-  --dataset runs/variable-data \
+  --dataset runs/sharp45-data \
   --config backend/experiments/local_sdf_training/continuous_training.toml \
-  --output runs/variable-model
+  --output runs/sharp45-model
 uv run python -m backend.experiments.local_sdf_independent.pipeline \
-  --training-dataset runs/variable-data --checkpoint runs/variable-model \
-  --sha256 "$SHA" --output runs/variable-obstacle \
-  --obstacle-fault --context-grid handcrafted sdf --anchors 150 --k-safe 10 --k-unsafe 1 \
-  --alpha .075 --unsafe-alpha .90 --reference-budget 3000 \
-  --calibration 500 --test 500 --seed 20261221
+  --training-dataset runs/sharp45-data --checkpoint runs/sharp45-model \
+  --sha256 "$SHA" --output runs/sharp45-context-grid \
+  --obstacle-fault --context-grid handcrafted sdf --anchors-grid 100 150 200 \
+  --alpha-grid .05 .075 .10 .15 --unsafe-alpha-grid .05 .20 .50 .90 \
+  --k-safe 10 --k-unsafe 1 --reference-budget 3000 \
+  --calibration 500 --test 500 --seed 20261222
 ```
 
 Set SHA from the trusted completed training receipt. Use `--context handcrafted`
 (default) or `--context sdf` for a single mode; `--context-grid handcrafted sdf`
-crosses both with the existing anchor/alpha axes (64 combinations per mode,
-128 total). All modes use one reference cohort, nested IDs, common probes and
-calibration/test draws; thresholds are frozen separately before any test draw.
+crosses both with the existing anchor/alpha axes (48 combinations per mode,
+96 total for the command above). All modes use one reference cohort, nested
+IDs, common probes and calibration/test draws; thresholds are frozen
+separately before any test draw.
 The root reference_bank.npz stores the first mode, shared probes/signatures;
 context_features_<mode>.npz stores only alternate feature matrices and IDs.
 Each grid directory records its mode and exact feature/reference artifacts.
