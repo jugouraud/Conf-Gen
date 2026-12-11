@@ -17,7 +17,8 @@ VARIABLE_CONTEXT_SCALES.setflags(write=False)
 CONTEXT_MODES = ('handcrafted', 'sdf')
 
 
-def context_features(scene, *, curved: bool = False, variable: bool = False) -> np.ndarray:
+def context_features(scene, *, curved: bool = False, variable: bool = False,
+                     include_clear: bool = False) -> np.ndarray:
     """Road features, signed bend when enabled, then optional circle features."""
     if scene.circles.shape not in ((0, 3), (1, 3)):
         raise ValueError('Expected zero or one obstacle')
@@ -31,7 +32,11 @@ def context_features(scene, *, curved: bool = False, variable: bool = False) -> 
     else:
         low, high = scene.polygon[:, 1].min(), scene.polygon[:, 1].max()
         road = [scene.goal[0], scene.speed, high-low, scene.goal[1], (low+high)/2]
-    value = np.r_[road, scene.circles.ravel()]
+    circle = scene.circles.ravel()
+    if include_clear:
+        value = np.r_[road, circle if circle.size else np.zeros(3), float(bool(circle.size))]
+    else:
+        value = np.r_[road, circle]
     if not np.isfinite(value).all():
         raise ValueError('Nonfinite geometric context')
     return value
@@ -56,7 +61,8 @@ class LocalScores:
 
 def run_context_scoring(query: np.ndarray, signature: np.ndarray,
                         safe: ClassBank, unsafe: ClassBank | None, k: int, *,
-                        k_unsafe: int | None = None, context_mode: str = 'handcrafted') -> LocalScores:
+                        k_unsafe: int | None = None, context_mode: str = 'handcrafted',
+                        include_clear: bool = False) -> LocalScores:
     """K is safe-class size; unsafe defaults to K. Stable bank order breaks ties.
 
     Distances use the same min(Frobenius / sqrt(J)) score as the existing
@@ -72,13 +78,14 @@ def run_context_scoring(query: np.ndarray, signature: np.ndarray,
             raise ValueError('Invalid scene embedding dimension')
         scales = np.ones(dimensions)
     elif context_mode == 'handcrafted':
-        base_dimensions = 5 if unsafe is None else 8
+        base_dimensions = 9 if include_clear else 5 if unsafe is None else 8
         extra = query.size - base_dimensions
         scales_by_extra = (CONTEXT_SCALES, CURVED_CONTEXT_SCALES, VARIABLE_CONTEXT_SCALES)
         if not 0 <= extra < len(scales_by_extra):
             raise ValueError('Invalid context or probe signature')
         dimensions = base_dimensions + extra
-        scales = scales_by_extra[extra][:dimensions]
+        scales = (np.r_[scales_by_extra[extra], 1.] if include_clear
+                  else scales_by_extra[extra][:dimensions])
     else:
         raise ValueError('Unknown context mode')
     if (query.shape != (dimensions,) or signature.ndim != 2 or not signature.size

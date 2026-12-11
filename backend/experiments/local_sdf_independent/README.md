@@ -24,7 +24,7 @@ uv run python -m backend.experiments.local_sdf_independent.pipeline \
 ```
 
 Use the trusted digest from the model training receipt. The command above is
-an independent obstacle POC on the mixed training population.
+a mixed independent POC on the mixed training population.
 CLI defaults: 100 safe and 100 unsafe anchors, 2500 reference attempts,
 300 calibration and 300 test
 primaries, K=5 per class, alpha=0.05 per class, 32 Heun steps, 9 fixed NULL-drift
@@ -35,6 +35,26 @@ at alpha=.05, or if anchors are too rare; that is an honest insufficient-yield
 result, not an invitation to tune on the held-out test. Increase independent
 sampling budgets or revise scene ranges using development evidence, then rerun
 from fresh geometry streams (new seed). Do not reuse the final test for tuning.
+
+## Mixed clear and obstacle population (default)
+
+The default `--regime mixed` reserves 25% of all retained anchors for
+physically obstacle-free safe scenes: floor(anchors/2) of the safe bank,
+with the remaining safe anchors split between detour and non-blocking
+scenes when enabled. Unsafe anchors still require obstacle overlap.
+Calibration and test independently shuffle exactly floor(N/4) clear
+slots before inference; all outcomes, including clear road-boundary
+failures, are retained. Use even anchor counts and primary counts divisible
+by four for exact 25%. Obstacle omission applies only to real obstacles.
+
+Both classes use the original joint decision and mixed repair. Handcrafted
+context appends an obstacle-presence indicator (scale 1); absent circle
+coordinates are zero. Learned SDF embeddings already share one shape.
+Nested banks preserve the scenario quotas. Clear-only and obstacle-only
+legacy runs remain available via `--regime clear` and `--regime obstacle`.
+Fixed scenario quotas do not imply exchangeability of pooled class scores;
+report mixed coverage empirically, not as a new conformal guarantee.
+The obstacle-only contract below otherwise remains applicable.
 
 ## Asymmetric KNN and optional development grid
 

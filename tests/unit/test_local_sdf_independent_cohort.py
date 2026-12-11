@@ -28,7 +28,7 @@ def settings():
 def sample(scene_id, scene, sdf, seed):
     # Inference boundary double, not evidence of actual model yield. Safe side
     # avoids the obstacle; the other behavior is a genuine colliding spline.
-    amplitude = (1.65 if scene.circles[0, 1] <= 0 else -1.65) if seed % 2 else 0.
+    amplitude = (1.65 if scene.circles[0, 1] <= 0 else -1.65) if len(scene.circles) and seed % 2 else 0.
     x, y = build_reference_spline(scene, 8., amplitude, 0., 0.)
     u = np.linspace(0, 1, 33)
     return np.column_stack((x(u), y(u)))
@@ -152,4 +152,29 @@ def test_mixed_obstacle_population_keeps_direct_safe_anchors_and_all_primaries(t
                 expected = rasterize_sdf(g.scene if row['obstacle_visible'] else
                                          replace(g.scene, circles=np.empty((0, 3))), config.grid)
                 np.testing.assert_array_equal(g.sdf, expected)
+        before = used.copy()
+
+
+def test_clear_mixture_reserves_quota_without_filtering_primaries(tmp_path):
+    config, safety = settings()
+    used = set()
+    refs = run_independent_cohort(config, safety, sample, tmp_path, 'reference',
+                                  seed=23, count=4, budget=300, used_geometries=used, regime='mixed')
+    assert len(refs) == 8
+    assert sum(g.scene.scenario == 'clear' for g in refs) == 2
+    assert all(g.report['label'] == 'safe' for g in refs if not len(g.scene.circles))
+    before = used.copy()
+
+    def failed(*args):
+        raise FloatingPointError('test failure')
+
+    for split in ('calibration', 'generalization_test'):
+        draws = run_independent_cohort(config, safety, failed, tmp_path, split, seed=23,
+                                       count=12, budget=24, used_geometries=used,
+                                       obstacle_fault=True, regime='mixed')
+        assert len(draws) == 12 and all(g.report['label'] == 'unavailable' for g in draws)
+        assert sum(not len(g.scene.circles) for g in draws) == 3
+        assert not before.intersection(g.scene.geometry_id for g in draws)
+        rows = [json.loads(line) for line in (tmp_path / f'{split}.jsonl').read_text().splitlines()]
+        assert all(row['selected'] and not row['obstacle_visible'] for row in rows if not row['circles'])
         before = used.copy()

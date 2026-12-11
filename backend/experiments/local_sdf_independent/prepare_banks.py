@@ -10,6 +10,7 @@ from backend.experiments.local_sdf_detection.prepare_detection import (
     probe_signature,
     unconditional_probes,
 )
+from backend.experiments.local_sdf_independent.generate_cohort import safe_scenario_quotas
 from backend.experiments.local_sdf_independent.score_context import (
     ClassBank,
     context_features,
@@ -19,7 +20,7 @@ from backend.src.trajectory_flow.generate_local_scenes import rasterize_sdf
 from backend.src.trajectory_flow.local_sdf_model import make_local_context
 
 
-def retrieval_features(scene, config, mode: str, model) -> np.ndarray:
+def retrieval_features(scene, config, mode: str, model, *, include_clear: bool = False) -> np.ndarray:
     if mode == 'sdf':
         # Preserve physical information access: reconstruct the full SDF even
         # when the generation/signature context has an omitted obstacle.
@@ -34,7 +35,7 @@ def retrieval_features(scene, config, mode: str, model) -> np.ndarray:
     if mode != 'handcrafted':
         raise ValueError('Unknown context mode')
     return context_features(scene, curved=config.dataset.curvature != (0., 0.),
-                            variable=config.dataset.include_s_bends)
+                            variable=config.dataset.include_s_bends, include_clear=include_clear)
 
 
 @dataclass(frozen=True)
@@ -48,6 +49,7 @@ class IndependentDetector:
     k: int
     k_unsafe: int | None = None
     context_mode: str = 'handcrafted'
+    include_clear: bool = False
 
     def context(self, generation):
         return make_local_context(generation.scene_id, generation.scene.goal, generation.scene.speed,
@@ -58,11 +60,13 @@ class IndependentDetector:
         return probe_signature(self.model, context, self.states, self.times)
 
     def features(self, generation) -> np.ndarray:
-        return retrieval_features(generation.scene, self.config, self.context_mode, self.model)
+        return retrieval_features(generation.scene, self.config, self.context_mode, self.model,
+                                  include_clear=self.include_clear)
 
     def score(self, generation, signature):
         return run_context_scoring(self.features(generation), signature, self.safe, self.unsafe,
-                                   self.k, k_unsafe=self.k_unsafe, context_mode=self.context_mode)
+                                   self.k, k_unsafe=self.k_unsafe, context_mode=self.context_mode,
+                                   include_clear=self.include_clear)
 
     def with_context_mode(self, mode: str, references, output: Path) -> 'IndependentDetector':
         """Replace retrieval features only; never regenerate probes or signatures."""
@@ -73,7 +77,8 @@ class IndependentDetector:
         def convert(bank):
             if bank is None:
                 return None
-            features = np.stack([retrieval_features(scenes[key], self.config, mode, self.model) for key in bank.ids])
+            features = np.stack([retrieval_features(scenes[key], self.config, mode, self.model,
+                                                   include_clear=self.include_clear) for key in bank.ids])
             features.setflags(write=False)
             return replace(bank, features=features)
 
@@ -86,7 +91,9 @@ class IndependentDetector:
 
     def subset(self, count: int, references) -> 'IndependentDetector':
         """Nested first-eligible quotas, with the maximum bank's frozen probes."""
-        mixed = self.unsafe is not None and self.config.dataset.include_nonblocking
+        mixed = self.unsafe is not None and (self.config.dataset.include_nonblocking or self.include_clear)
+        quotas = safe_scenario_quotas(count, self.config.dataset.include_nonblocking,
+                                     'mixed' if self.include_clear else 'obstacle')
         scenarios = {g.scene_id: g.scene.scenario for g in references}
 
         def take(bank, safe_class):
@@ -94,8 +101,11 @@ class IndependentDetector:
                 return None
             indices = list(range(count))
             if safe_class and mixed:
-                indices = sorted([i for i, key in enumerate(bank.ids) if scenarios[key] == 'detour'][:count-count//2]
-                                 + [i for i, key in enumerate(bank.ids) if scenarios[key] == 'nonblocking'][:count//2])
+                indices = []
+                for scenario, quota in quotas.items():
+                    candidates = [i for i, key in enumerate(bank.ids) if scenarios[key] == scenario]
+                    indices.extend(candidates[:quota])
+                indices.sort()
             if len(indices) != count or count > len(bank.ids):
                 raise ValueError('Invalid nested reference quota')
             features, signatures = bank.features[indices], bank.signatures[indices]
@@ -110,14 +120,15 @@ class IndependentDetector:
 def run_prepare_independent_banks(references, config, model, safety, output: Path, *,
                                   seed: int, k: int, regime: str = 'obstacle',
                                   k_unsafe: int | None = None, context_mode: str = 'handcrafted') -> IndependentDetector:
-    if regime not in ('clear', 'obstacle') or any(
-            len(g.scene.circles) != (0 if regime == 'clear' else 1) for g in references):
+    allowed = {'clear': (0,), 'obstacle': (1,), 'mixed': (0, 1)}
+    if regime not in allowed or any(len(g.scene.circles) not in allowed[regime] for g in references):
         raise ValueError('Reference regime mismatch')
     labels = ('safe',) if regime == 'clear' else ('safe', 'unsafe')
     groups = {label: [g for g in references if g.report['label'] == label] for label in labels}
     if (not 1 <= k <= len(groups['safe']) or len(groups['safe']) < 3
-            or (regime == 'obstacle' and not 1 <= (k if k_unsafe is None else k_unsafe) <= len(groups['unsafe']))
-            or (regime == 'obstacle' and len(groups['unsafe']) < 3)
+            or (regime != 'clear' and not 1 <= (k if k_unsafe is None else k_unsafe) <= len(groups['unsafe']))
+            or (regime != 'clear' and (len(groups['unsafe']) < 3
+                                      or any(not len(g.scene.circles) for g in groups['unsafe'])))
             or len({g.scene.geometry_id for g in references}) != len(references)
             or sum(map(len, groups.values())) != len(references)):
         raise ValueError('Invalid independent reference bank')
@@ -134,7 +145,8 @@ def run_prepare_independent_banks(references, config, model, safety, output: Pat
     banks = {}
     for label, rows in groups.items():
         contexts = tuple(map(context, rows))
-        features = np.stack([retrieval_features(g.scene, config, context_mode, model) for g in rows])
+        features = np.stack([retrieval_features(g.scene, config, context_mode, model,
+                                               include_clear=regime == 'mixed') for g in rows])
         signatures = np.stack([probe_signature(model, c, states, times) for c in contexts])
         features.setflags(write=False)
         signatures.setflags(write=False)
@@ -146,4 +158,4 @@ def run_prepare_independent_banks(references, config, model, safety, output: Pat
                 for key in ('ids', 'features', 'signatures')})
     model.assert_frozen()
     return IndependentDetector(model, config, states, times, banks['safe'], banks.get('unsafe'),
-                               k, k_unsafe, context_mode)
+                               k, k_unsafe, context_mode, regime == 'mixed')

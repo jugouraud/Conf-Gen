@@ -25,6 +25,7 @@ from backend.experiments.local_sdf_independent.generate_cohort import (
     OBSTACLE_X_FRACTION,
     OBSTACLE_Y_M,
     run_independent_cohort,
+    safe_scenario_quotas,
 )
 from backend.experiments.local_sdf_independent.prepare_banks import (
     run_prepare_independent_banks,
@@ -73,7 +74,7 @@ def configuration_grid(args: argparse.Namespace) -> tuple:
         raise ValueError('Invalid context grid')
     anchors, alphas, unsafe_alphas = [tuple(values) if values is not None else (scalar,)
                                       for values, scalar in axes]
-    regime = getattr(args, 'regime', 'obstacle')
+    regime = getattr(args, 'regime', 'mixed')
     ks = getattr(args, 'k_safe', None)
     ku = getattr(args, 'k_unsafe', None)
     ks = args.k if ks is None else ks
@@ -101,8 +102,8 @@ def run_independent_poc(args: argparse.Namespace) -> dict:
             or not 0 <= args.seed < 2**32):
         raise ValueError('Invalid POC sizes or budget')
     obstacle_fault = getattr(args, 'obstacle_fault', False)
-    regime = getattr(args, 'regime', 'obstacle')
-    if regime not in ('obstacle', 'clear') or (regime == 'clear' and obstacle_fault):
+    regime = getattr(args, 'regime', 'mixed')
+    if regime not in ('obstacle', 'clear', 'mixed') or (regime == 'clear' and obstacle_fault):
         raise ValueError('Clear regime requires no obstacle fault')
     output = args.output.resolve()
     for source in (args.training_dataset, args.checkpoint):
@@ -119,8 +120,11 @@ def run_independent_poc(args: argparse.Namespace) -> dict:
         context_names.append('road_bend_inv_m')
     if variable:
         context_names.append('road_sweep_inv_m')
-    if regime == 'obstacle':
+    if regime != 'clear':
         context_names.extend(['obstacle_x_m', 'obstacle_y_m', 'radius_m'])
+    if regime == 'mixed':
+        context_names.append('obstacle_present')
+        scales = np.r_[scales, 1.]
     feature_schemas = {
         'handcrafted': {'names': context_names, 'scales': scales[:len(context_names)].tolist(),
                         'representation': 'physical_units'},
@@ -183,7 +187,7 @@ def run_independent_poc(args: argparse.Namespace) -> dict:
             sources.append('backend/src/trajectory_flow/continuous_local_sdf.py')
             feature_schemas['sdf']['dimensions'] = model.architecture.context_width
             publish_record(output / 'experiment.json', {
-                'schema': 'local-sdf-independent-poc-v8', 'base_commit': 'cc4e8998cece3224ddf8511b0dcc25e67b182fe3',
+                'schema': 'local-sdf-independent-poc-v9', 'base_commit': '498c6b988ce78da51484c83ff4c1efd87e584692',
                 'settings': {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()},
                 'grid_mode': grid_mode, 'k_safe': ks, 'k_unsafe': ku,
                 'configurations': configurations, 'max_reference_quota': max_anchors,
@@ -194,16 +198,17 @@ def run_independent_poc(args: argparse.Namespace) -> dict:
                 'runtime': {'python': platform.python_version(), 'numpy': np.__version__, 'torch': str(torch.__version__)},
                 'source_sha256': calculate_source_fingerprints(sources),
                 'obstacle_distribution': {
-                    'nonblocking_probability': .5 if regime == 'obstacle' and config.dataset.include_nonblocking else 0.,
+                    'clear_fraction': .25 if regime == 'mixed' else float(regime == 'clear'),
+                    'nonblocking_probability_given_obstacle': .5 if regime != 'clear' and config.dataset.include_nonblocking else 0.,
                     'nonblocking_law': 'dataset roadside endpoint corridor; see nominal_config',
-                    'safe_anchor_quota': 'half nonblocking, remainder detour when mixed',
+                    'safe_anchor_quota': safe_scenario_quotas(max_anchors, config.dataset.include_nonblocking, regime),
                     'detour_x_fraction': FAULT_X_FRACTION if obstacle_fault else OBSTACLE_X_FRACTION,
                     'detour_y_m': FAULT_Y_M if obstacle_fault else OBSTACLE_Y_M,
                     'y_reference': 'road_center',
                     'detour_radius_m': FAULT_RADIUS_M if obstacle_fault else OBSTACLE_RADIUS_M,
                 },
                 'conditioning_fault': {'mode': 'obstacle_omission' if obstacle_fault else 'none',
-                                       'probability': .5 if obstacle_fault else 0.,
+                                       'probability_given_obstacle': .5 if obstacle_fault else 0.,
                                        'physical_scene': 'unchanged; retrieval and validation use real geometry'},
                 'context_modes': modes, 'reference_bank_context_mode': modes[0],
                 'context_schemas': {mode: feature_schemas[mode] for mode in modes},
@@ -211,7 +216,8 @@ def run_independent_poc(args: argparse.Namespace) -> dict:
                 'retrieval_environment': 'physical_scene_including_omitted_obstacles',
                 'configuration_columns': ['anchors', 'alpha', 'unsafe_alpha', 'context_mode'],
                 'score': 'minimum Frobenius / sqrt(J) within each available class context KNN',
-                'split_policy': 'independent RNG streams; all attempted geometry IDs reserved; one draw per geometry',
+                'split_policy': ('independent RNG streams; all attempted geometry IDs reserved; one draw per geometry; '
+                                 'mixed calibration/test each preassign floor(N/4) clear primaries; pooled coverage empirical'),
                 'repair_policy': ('nearest safe signature; minimum signature-accepted constant mixed strength on grid; '
                                   'raw physical evaluation only'),
             })
@@ -284,6 +290,8 @@ def run_independent_poc(args: argparse.Namespace) -> dict:
                       {'context_mode': modes[0], 'detection': runs[0]['detection'], 'repair': runs[0]['repair']})
             result.update(artifacts=artifacts,
                           scope=f'independent {regime} primary draws; not closed-loop or repaired-output coverage')
+            if regime == 'mixed':
+                result['scope'] += '; fixed clear quotas: pooled class coverage is empirical'
             if grid_mode:
                 result['scope'] += '; common development cohort, select externally and validate on a fresh seed'
             if obstacle_fault:
@@ -301,8 +309,8 @@ def main(argv=None) -> int:
     for name in ('training-dataset', 'checkpoint', 'output'):
         parser.add_argument('--'+name, type=Path, required=True)
     parser.add_argument('--sha256', required=True, help='Trusted weights.pt SHA-256')
-    parser.add_argument('--regime', choices=('obstacle', 'clear'), default='obstacle',
-                        help='Separate physical populations; clear uses a safe-only detector')
+    parser.add_argument('--regime', choices=('mixed', 'obstacle', 'clear'), default='mixed',
+                        help='Mixed: 25%% clear primaries and anchors; clear-only uses a safe-only detector')
     parser.add_argument('--obstacle-fault', action='store_true',
                         help='Controlled POC: central obstacles, 50%% independent SDF omission')
     for name, kind, default in (('anchors', int, 100), ('alpha', float, .05), ('unsafe-alpha', float, .05)):

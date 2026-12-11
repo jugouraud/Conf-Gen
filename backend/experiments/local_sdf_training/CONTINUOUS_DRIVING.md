@@ -43,7 +43,18 @@ uv run python -m backend.experiments.local_sdf_training.train_model \
 Set SHA to the trusted weights_sha256 in the completed training metadata.
 The existing independent orchestrator generates references, defines frozen
 banks and NULL probes, samples calibration, freezes cutoffs, then generates
-and evaluates independent test primaries. Keep both runs separate.
+and evaluates independent test primaries. The default mixed run includes 25% clear scenes:
+
+```sh
+uv run python -m backend.experiments.local_sdf_independent.pipeline \
+  --training-dataset runs/continuous-data --checkpoint runs/continuous-model \
+  --sha256 "$SHA" --output runs/continuous-mixed --regime mixed \
+  --obstacle-fault --anchors 30 --reference-budget 2000 \
+  --calibration 300 --test 200 --k 5 --alpha .05 --unsafe-alpha .05 \
+  --intervals 10 --seed 20261213
+```
+
+For separate obstacle-only and clear-only baseline runs:
 
 ```sh
 uv run python -m backend.experiments.local_sdf_independent.pipeline \
@@ -195,7 +206,7 @@ uv run python -m backend.experiments.local_sdf_training.train_model \
 uv run python -m backend.experiments.local_sdf_independent.pipeline \
   --training-dataset runs/sharp45-data --checkpoint runs/sharp45-model \
   --sha256 "$SHA" --output runs/sharp45-context-grid \
-  --obstacle-fault --context-grid handcrafted sdf --anchors-grid 100 150 200 \
+  --regime mixed --obstacle-fault --context-grid handcrafted sdf --anchors-grid 100 150 200 \
   --alpha-grid .05 .075 .10 .15 --unsafe-alpha-grid .05 .20 .50 .90 \
   --k-safe 10 --k-unsafe 1 --reference-budget 3000 \
   --calibration 500 --test 500 --seed 20261222
@@ -211,7 +222,7 @@ The root reference_bank.npz stores the first mode, shared probes/signatures;
 context_features_<mode>.npz stores only alternate feature matrices and IDs.
 Each grid directory records its mode and exact feature/reference artifacts.
 `comparison.json` names the mode for every run. Grid settings are development
-choices, not independently validated. Run clear separately
+choices, not independently validated. Use the clear-only baseline if needed
 and inspect all five road types, including infeasible/unresolved outputs,
 collision rates before/after repair, false positives and safe regressions.
 Do not tune the final test cohort; a fresh frozen run is required after any

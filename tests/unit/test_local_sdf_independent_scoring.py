@@ -1,10 +1,13 @@
 """Independent context retrieval: no paired ordering or outcome information."""
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 
 from backend.experiments.local_sdf_independent.score_context import (
     ClassBank,
+    context_features,
     run_context_scoring,
 )
 
@@ -73,3 +76,18 @@ def test_asymmetric_knn_preserves_safe_repair_target_and_filters_unsafe():
     assert repaired.safe == 0. and repaired.unsafe == 2.
     with pytest.raises(ValueError, match='bank or context K'):
         run_context_scoring(np.zeros(8), np.zeros((1, 1)), safe, unsafe, 3, k_unsafe=3)
+
+
+def test_mixed_context_scores_clear_and_obstacle_in_joint_bank():
+    polygon = np.array([[-2., -2.], [10., 2.]])
+    clear = SimpleNamespace(goal=np.array([8., 0.]), speed=1., polygon=polygon, circles=np.empty((0, 3)))
+    obstacle = SimpleNamespace(goal=clear.goal, speed=1., polygon=polygon, circles=np.array([[4., 0., .5]]))
+    a, b = (context_features(s, include_clear=True) for s in (clear, obstacle))
+    assert a.shape == b.shape == (9,)
+    np.testing.assert_array_equal(a[-4:], [0., 0., 0., 0.])
+    np.testing.assert_array_equal(b[-4:], [4., 0., .5, 1.])
+    safe = ClassBank(('clear', 'obstacle'), (None, None), np.stack([a, b]), np.array([[[2.]], [[1.]]]))
+    unsafe = ClassBank(('collision',), (None,), b[None], np.array([[[0.]]]))
+    result = run_context_scoring(a, np.array([[2.]]), safe, unsafe, 1, include_clear=True)
+    assert result.safe_indices == (0,) and result.unsafe_indices == (0,)
+    assert result.safe == 0. and result.unsafe == 2.

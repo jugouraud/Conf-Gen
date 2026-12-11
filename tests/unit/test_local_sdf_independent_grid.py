@@ -73,3 +73,19 @@ def test_nested_banks_preserve_mixed_quotas_order_and_fixed_probes():
     assert (small.k, small.k_unsafe) == (2, 1)
     np.testing.assert_array_equal(small.safe.signatures, safe.signatures[[0, 1, 3]])
     assert not small.safe.signatures.flags.writeable
+
+
+def test_nested_mixed_banks_keep_clear_quota():
+    ids = ('d0', 'c0', 'n0', 'c1', 'd1', 'c2', 'n1', 'c3')
+    safe = ClassBank(ids, ids, np.zeros((8, 9)), np.zeros((8, 1, 1)))
+    unsafe = ClassBank(tuple(f'u{i}' for i in range(8)), (None,)*8,
+                       np.zeros((8, 9)), np.zeros((8, 1, 1)))
+    names = {'d': 'detour', 'n': 'nonblocking', 'c': 'clear', 'u': 'detour'}
+    refs = [SimpleNamespace(scene_id=key, scene=SimpleNamespace(scenario=names[key[0]]))
+            for key in safe.ids + unsafe.ids]
+    cfg = SimpleNamespace(dataset=SimpleNamespace(include_nonblocking=True))
+    detector = IndependentDetector(None, cfg, np.zeros((1, 1)), np.zeros(1), safe, unsafe, 2,
+                                   include_clear=True)
+    small = detector.subset(4, refs)
+    assert small.safe.ids == ('d0', 'c0', 'n0', 'c1')
+    assert len(small.unsafe.ids) == 4 and small.states is detector.states
