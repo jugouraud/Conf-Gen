@@ -178,3 +178,55 @@ def test_clear_mixture_reserves_quota_without_filtering_primaries(tmp_path):
         rows = [json.loads(line) for line in (tmp_path / f'{split}.jsonl').read_text().splitlines()]
         assert all(row['selected'] and not row['obstacle_visible'] for row in rows if not row['circles'])
         before = used.copy()
+
+
+def test_counterfactual_quota_keeps_both_directions_and_clear_controls(tmp_path):
+    from backend.experiments.local_sdf_independent.counterfactual_reference import counterfactual_replay_eligible
+    from backend.experiments.local_sdf_safety.validate_generated_path import run_generated_path_validation
+    config, safety = settings()
+    config = replace(config, dataset=replace(config.dataset, include_nonblocking=True))
+    used = set()
+
+    def primary(scene_id, scene, sdf, seed):
+        x, y = build_reference_spline(scene, 8., 0., 0., 0.)
+        u = np.linspace(0, 1, 33)
+        return np.column_stack((x(u), y(u)))
+
+    def builder(g, *, bend, cubic):
+        target = 'safe' if g.report['label'] == 'unsafe' else 'unsafe'
+        for amplitude in (-2.5, -2., -1.65, 1.65, 2., 2.5, 3., -3.):
+            x, y = build_reference_spline(g.scene, 8., amplitude, 0., 0., bend=bend, cubic=cubic)
+            u = np.linspace(0, 1, 33)
+            path = np.column_stack((x(u), y(u)))
+            diagnostics, report = run_generated_path_validation(path, g.scene, config, safety)
+            if counterfactual_replay_eligible(report, 0., safety, target_label=target,
+                                              diagnostics=diagnostics, scene=g.scene):
+                return replace(g, scene_id=g.scene_id+'-counterfactual', path=path,
+                               diagnostics=diagnostics, report=report, embedding_delta=(.5,),
+                               counterfactual_of=g.scene_id), {'status': 'validated', 'replay_xy_rms_m': 0.}
+        return None, {'status': 'no_target'}
+
+    refs = run_independent_cohort(config, safety, primary, tmp_path, 'reference', seed=23,
+                                  count=4, budget=400, used_geometries=used, regime='mixed',
+                                  counterfactual_pairs=4, counterfactual_builder=builder)
+    derived = [g for g in refs if g.counterfactual_of is not None]
+    assert len(refs) == 10 and len(derived) == 4
+    assert sum(g.scene.scenario == 'clear' for g in refs) == 2
+    directions = []
+    for g in derived:
+        parent = next(p for p in refs if p.scene_id == g.counterfactual_of)
+        assert parent.scene is g.scene and parent.seed == g.seed
+        directions.append((parent.report['label'], g.report['label']))
+    assert sorted(directions) == [('safe', 'unsafe')]*2 + [('unsafe', 'safe')]*2
+    receipt = json.loads((tmp_path / 'reference_receipt.json').read_text())
+    assert receipt['counterfactual_pairs'] == 4 and receipt['selected'] == {'safe': 6, 'unsafe': 4}
+    rows = [json.loads(line) for line in (tmp_path / 'reference.jsonl').read_text().splitlines()]
+    assert all(r['obstacle_visible'] for r in rows if r['selected'] and r['circles'])
+    before = used.copy()
+    test = run_independent_cohort(config, safety, primary, tmp_path, 'generalization_test', seed=23,
+                                  count=12, budget=24, used_geometries=used, regime='mixed')
+    assert all(not g.embedding_delta and g.scene.geometry_id not in before for g in test)
+    with pytest.raises(ValueError, match='Counterfactual pair quota'):
+        run_independent_cohort(config, safety, primary, tmp_path, 'calibration', seed=23,
+                               count=4, budget=8, used_geometries=used, regime='mixed',
+                               counterfactual_pairs=4, counterfactual_builder=builder)

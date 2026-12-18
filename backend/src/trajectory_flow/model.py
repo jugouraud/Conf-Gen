@@ -261,6 +261,11 @@ class TrajectoryFlowModel(nn.Module):
                 raise ValueError("Dropout mask must be one boolean per example")
             scene = torch.where(drop_mask[:, None], self.null_scene, scene)
             guide = torch.where(drop_mask[:, None], self.null_guidance, guide)
+        return self.drift_from_embeddings(x, t, scene, guide)
+
+    def drift_from_embeddings(self, x: torch.Tensor, t: torch.Tensor,
+                              scene: torch.Tensor, guide: torch.Tensor) -> torch.Tensor:
+        """Evaluate the same frozen network with explicit differentiable embeddings."""
         angles = 2 * torch.pi * t
         clock = torch.cat((t, torch.sin(angles), torch.cos(angles),
                            torch.sin(2 * angles), torch.cos(2 * angles)), -1)

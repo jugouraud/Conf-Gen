@@ -56,6 +56,75 @@ Fixed scenario quotas do not imply exchangeability of pooled class scores;
 report mixed coverage empirically, not as a new conformal guarantee.
 The obstacle-only contract below otherwise remains applicable.
 
+## Bidirectional counterfactual references (opt-in)
+
+Set `--counterfactual-pairs N --anchors N` to construct N complete obstacle
+pairs; no unpaired obstacle anchors are retained. The dataset must enable
+nonblocking scenes. The fixed bank size is required; alpha and context grids
+remain supported. Half (rounded down) of pairs use nonblocking scenes;
+the remainder use detour scenes. In mixed regime add floor(2*N/3) independent
+clear safe controls, preserving approximately 25% clear anchors overall.
+Thus mixed mode has N unsafe and N+floor(2*N/3) safe anchors. Obstacle regime
+has N anchors per class. Clear-only regime cannot use this mode.
+
+- Detour: genuine full-context collision -> procedural safe trajectory ->
+  reverse/forward conditioning fit -> safe replay.
+- Nonblocking: genuine full-context safe generation -> procedural colliding
+  trajectory -> reverse/forward conditioning fit -> unsafe replay.
+- Clear: full-context natural safe controls only, with no fabricated obstacle
+  or artificial road departure.
+
+The detour law is unchanged from the simplified POC (straight/gentle bends,
+no S-bends, 55-70% road length, +/-0.25 m lateral, radius 0.55-0.85 m).
+Nonblocking obstacles use the dataset's roadside law on simplified roads.
+Every pair has identical geometry, complete SDF, endpoints and original seed.
+The procedural target is selected in the representable codec subspace, then
+fitted with 240 Adam iterations through forward and reverse Heun. Only the
+static scene embedding offset changes. Both labels require dynamic feasibility.
+Safe targets/replays require clearance lower bound >= 0.30 m (or stricter
+configured margin); unsafe targets/replays require clearance upper bound
+<= -unsafe_margin and witnessed actual obstacle overlap at that margin.
+Both replay directions require finite XY RMS <= 0.15 m; no minimum detour
+is required for these counterfactual pairs. No fit/target means both members
+are rejected, never a partial pair or relaxed cutoff.
+
+Add `--strong-pair-contrast` for the strong-differentiation ablation. Both
+obstacle pair members (including the natural primary) must satisfy the
+stricter safe lower clearance >= 0.50 m or unsafe upper clearance and
+obstacle-specific overlap <= -0.20 m, or stricter configured margins.
+The procedural codec-projected target and the actual same-seed reconstructed
+pair must each have XY RMS separation >= 0.80 m and maximum absolute lateral
+separation >= 1.50 m at matched physical nodes. Rank feasible procedural
+candidates by descending pair RMS minus 0.10 s^2 times acceleration RMS
+(finite-difference proxy), not similarity to the primary. Reconstruction
+RMS <= 0.15 m and dynamic feasibility remain mandatory. Both pair directions
+use the same gates. No signature-distance threshold is fitted or imposed.
+Clear controls, quotas, scene sampling law, inversion, KNN, calibration and
+repair are unchanged (stress endpoint checks use the stricter clearance).
+The receipt stores the policy; attempts store projected/replayed separation
+and signed dominant lateral correction (safe minus unsafe, ego y axis).
+The side is diagnostic only; no side quota or coverage claim is made.
+Budget exhaustion fails explicitly, so begin with a small pair bank.
+
+The fitted offsets are retained for actual fixed-probe drift and steering;
+KNN uses unchanged physical context features. `reference.jsonl` stores both
+classes and explicit parent IDs; `counterfactual_attempts.jsonl` reports
+primary class, direction, targets, fit residuals and replay outcomes.
+Receipt labels/visibility count primaries only; selected counts include
+both pair members and clear controls. All attempted geometries are reserved
+across splits. Calibration and test remain original unselected draws, and
+must be recalibrated against the new reference bank. `--obstacle-fault` can
+still change held-out inference, but never hides obstacles in paired references.
+
+For a POC use `--anchors 20 --counterfactual-pairs 20 --reference-budget 10000
+--regime obstacle --context sdf` with the usual model arguments. Mixed mode
+preserves the clear controls instead. Artificial unsafe fields are deliberately
+constructed failure modes, not observations of natural failure frequency.
+This is source-seed development evidence, not a transfer/safety guarantee;
+fixed probes still cannot distinguish two seeds with identical conditioning.
+Run `uv run pytest tests/unit/test_local_sdf_counterfactual_reference.py`
+with the existing independent cohort tests.
+
 ## Asymmetric KNN and optional development grid
 
 `--k` remains the fallback for either class (default 5). Override one or both

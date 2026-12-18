@@ -52,9 +52,7 @@ class IndependentDetector:
     include_clear: bool = False
 
     def context(self, generation):
-        return make_local_context(generation.scene_id, generation.scene.goal, generation.scene.speed,
-                                  generation.sdf, self.config.grid, self.config.dataset.horizon,
-                                  self.config.dataset.dt)
+        return generation_context(generation, self.config)
 
     def signature(self, context):
         return probe_signature(self.model, context, self.states, self.times)
@@ -117,6 +115,35 @@ class IndependentDetector:
         return replace(self, safe=take(self.safe, True), unsafe=take(self.unsafe, False))
 
 
+def generation_context(g, config):
+    context = make_local_context(g.scene_id, g.scene.goal, g.scene.speed, g.sdf, config.grid,
+                                 config.dataset.horizon, config.dataset.dt)
+    return replace(context, embedding_delta=g.embedding_delta) if g.embedding_delta else context
+
+
+def reference_geometries_valid(references) -> bool:
+    """Only explicit same-scene unsafe/safe counterfactual pairs may repeat a geometry."""
+    by_id = {g.scene_id: g for g in references}
+    if len(by_id) != len(references):
+        return False
+    primary_geometries = set()
+    parents = set()
+    for g in references:
+        if g.counterfactual_of is None:
+            if g.embedding_delta or g.scene.geometry_id in primary_geometries:
+                return False
+            primary_geometries.add(g.scene.geometry_id)
+            continue
+        parent = by_id.get(g.counterfactual_of)
+        if (parent is None or parent.counterfactual_of is not None or parent.embedding_delta
+                or parent.scene_id in parents or parent.scene is not g.scene or parent.seed != g.seed
+                or not np.array_equal(parent.sdf, g.sdf) or not g.embedding_delta
+                or {g.report['label'], parent.report['label']} != {'safe', 'unsafe'}):
+            return False
+        parents.add(parent.scene_id)
+    return True
+
+
 def run_prepare_independent_banks(references, config, model, safety, output: Path, *,
                                   seed: int, k: int, regime: str = 'obstacle',
                                   k_unsafe: int | None = None, context_mode: str = 'handcrafted') -> IndependentDetector:
@@ -129,13 +156,12 @@ def run_prepare_independent_banks(references, config, model, safety, output: Pat
             or (regime != 'clear' and not 1 <= (k if k_unsafe is None else k_unsafe) <= len(groups['unsafe']))
             or (regime != 'clear' and (len(groups['unsafe']) < 3
                                       or any(not len(g.scene.circles) for g in groups['unsafe'])))
-            or len({g.scene.geometry_id for g in references}) != len(references)
+            or not reference_geometries_valid(references)
             or sum(map(len, groups.values())) != len(references)):
         raise ValueError('Invalid independent reference bank')
 
     def context(g):
-        return make_local_context(g.scene_id, g.scene.goal, g.scene.speed, g.sdf, config.grid,
-                                  config.dataset.horizon, config.dataset.dt)
+        return generation_context(g, config)
 
     # As in the original detector, probes use NULL drift, not conditional paths.
     # Three fixed reference endpoints; independent Gaussian probe seeds.

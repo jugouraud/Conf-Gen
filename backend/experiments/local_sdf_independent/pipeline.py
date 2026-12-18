@@ -17,6 +17,12 @@ from backend.experiments.local_sdf_detection.calibrate_detection import (
 from backend.experiments.local_sdf_detection.evaluate_detection import (
     run_detection_evaluation,
 )
+from backend.experiments.local_sdf_independent.counterfactual_reference import (
+    FIT_ITERATIONS, FIT_LR, FIT_MIN_CLEARANCE_M, FIT_OFFSET_LIMIT, FIT_REGULARIZATION, FIT_XY_RMS_M,
+    STRESS_CURVATURE, STRESS_RADIUS_M, STRESS_TYPES, STRESS_X_FRACTION, STRESS_Y_M,
+    STRONG_EFFORT_WEIGHT_S2, STRONG_PAIR_LATERAL_M, STRONG_PAIR_RMS_M,
+    contrast_safety, counterfactual_quotas, run_counterfactual_reference,
+)
 from backend.experiments.local_sdf_independent.generate_cohort import (
     FAULT_RADIUS_M,
     FAULT_X_FRACTION,
@@ -105,12 +111,22 @@ def run_independent_poc(args: argparse.Namespace) -> dict:
     regime = getattr(args, 'regime', 'mixed')
     if regime not in ('obstacle', 'clear', 'mixed') or (regime == 'clear' and obstacle_fault):
         raise ValueError('Clear regime requires no obstacle fault')
+    pairs = getattr(args, 'counterfactual_pairs', 0)
+    strong_contrast = getattr(args, 'strong_pair_contrast', False)
+    if strong_contrast and not pairs:
+        raise ValueError('Strong pair contrast requires --counterfactual-pairs')
+    if type(pairs) is not int or pairs not in (0, max_anchors) or (pairs and (regime == 'clear'
+            or getattr(args, 'anchors_grid', None) is not None)):
+        raise ValueError('Counterfactual pairs must equal --anchors in a fixed two-class bank')
     output = args.output.resolve()
     for source in (args.training_dataset, args.checkpoint):
         source = source.resolve()
         if output == source or output in source.parents or source in output.parents:
             raise ValueError('Output must be separate from the frozen input artifacts')
     nominal, config = read_local_metadata(args.training_dataset)
+    pair_quotas = counterfactual_quotas(pairs, config.dataset.include_nonblocking, regime) if pairs else {}
+    if pairs and not config.dataset.include_nonblocking:
+        raise ValueError('Bidirectional pairs require a dataset with nonblocking scenes enabled')
     curved = config.dataset.curvature != (0., 0.)
     variable = config.dataset.include_s_bends
     scales = (VARIABLE_CONTEXT_SCALES if variable else
@@ -184,10 +200,15 @@ def run_independent_poc(args: argparse.Namespace) -> dict:
                 'local_dataset_config', 'generate_local_scenes', 'local_sdf_model', 'read_local_dataset',
                 'sample_local_references', 'sample', 'train')]
             sources += ['backend/src/expert/config.py', 'backend/src/expert/storage.py', 'backend/src/common/storage.py']
-            sources.append('backend/src/trajectory_flow/continuous_local_sdf.py')
+            sources.extend(['backend/src/trajectory_flow/continuous_local_sdf.py',
+                            'backend/src/trajectory_flow/model.py',
+                            'backend/experiments/local_sdf_independent/counterfactual_reference.py'])
+            if pairs and (2*pairs+pair_quotas['clear'])*dimension > 4_000_000:
+                raise ValueError('Counterfactual bank exceeds fixed probe matrix budget')
             feature_schemas['sdf']['dimensions'] = model.architecture.context_width
+            pair_safety = contrast_safety(safety, strong_contrast)
             publish_record(output / 'experiment.json', {
-                'schema': 'local-sdf-independent-poc-v9', 'base_commit': '498c6b988ce78da51484c83ff4c1efd87e584692',
+                'schema': 'local-sdf-independent-poc-v12', 'base_commit': '590da51623a30808747a8b577d3ca672dd03a005',
                 'settings': {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()},
                 'grid_mode': grid_mode, 'k_safe': ks, 'k_unsafe': ku,
                 'configurations': configurations, 'max_reference_quota': max_anchors,
@@ -201,7 +222,7 @@ def run_independent_poc(args: argparse.Namespace) -> dict:
                     'clear_fraction': .25 if regime == 'mixed' else float(regime == 'clear'),
                     'nonblocking_probability_given_obstacle': .5 if regime != 'clear' and config.dataset.include_nonblocking else 0.,
                     'nonblocking_law': 'dataset roadside endpoint corridor; see nominal_config',
-                    'safe_anchor_quota': safe_scenario_quotas(max_anchors, config.dataset.include_nonblocking, regime),
+                    'safe_anchor_quota': pair_quotas if pairs else safe_scenario_quotas(max_anchors, config.dataset.include_nonblocking, regime),
                     'detour_x_fraction': FAULT_X_FRACTION if obstacle_fault else OBSTACLE_X_FRACTION,
                     'detour_y_m': FAULT_Y_M if obstacle_fault else OBSTACLE_Y_M,
                     'y_reference': 'road_center',
@@ -216,14 +237,44 @@ def run_independent_poc(args: argparse.Namespace) -> dict:
                 'retrieval_environment': 'physical_scene_including_omitted_obstacles',
                 'configuration_columns': ['anchors', 'alpha', 'unsafe_alpha', 'context_mode'],
                 'score': 'minimum Frobenius / sqrt(J) within each available class context KNN',
-                'split_policy': ('independent RNG streams; all attempted geometry IDs reserved; one draw per geometry; '
+                'split_policy': ('independent RNG streams; all attempted geometry IDs reserved; one primary per geometry; '
                                  'mixed calibration/test each preassign floor(N/4) clear primaries; pooled coverage empirical'),
+                'counterfactual_reference': {'pairs': pairs, 'stress_types': STRESS_TYPES,
+                    'fit_iterations': FIT_ITERATIONS, 'learning_rate': FIT_LR,
+                    'regularization': FIT_REGULARIZATION, 'offset_limit_per_coordinate': FIT_OFFSET_LIMIT,
+                    'maximum_replay_xy_rms_m': FIT_XY_RMS_M,
+                    'minimum_replay_clearance_m': max(pair_safety.safe_margin, FIT_MIN_CLEARANCE_M),
+                    'strong_pair_contrast': strong_contrast,
+                    'contrast_policy': {'minimum_pair_xy_rms_m': STRONG_PAIR_RMS_M,
+                        'minimum_pair_max_lateral_m': STRONG_PAIR_LATERAL_M,
+                        'acceleration_rms_weight_s2': STRONG_EFFORT_WEIGHT_S2,
+                        'ranking': 'maximize projected pair RMS minus weighted acceleration RMS',
+                        'gate': 'both procedural target and reconstructed pair; clear controls excluded'}
+                        if strong_contrast else None,
+                    'dynamic_feasibility_required': True, 'minimum_safe_detour_m': None,
+                    'stress_geometry': {'curvature_inv_m': STRESS_CURVATURE, 's_bends': False,
+                        'max_turn_angle_deg': 0., 'x_fraction': STRESS_X_FRACTION,
+                        'road_relative_y_m': STRESS_Y_M, 'radius_m': STRESS_RADIUS_M},
+                    'objective': 'forward target + reverse original seed normalized latent MSE + offset MSE',
+                    'retrieval': 'physical full SDF, never fitted embedding',
+                    'pair_quotas_including_clear_controls': pair_quotas,
+                    'directions': {'detour': 'unsafe_to_safe', 'nonblocking': 'safe_to_unsafe'},
+                    'minimum_unsafe_overlap_m': pair_safety.unsafe_margin,
+                    'unsafe_bank': 'natural detour collisions + fitted nonblocking collisions if pairs > 0',
+                    'scope': 'reference-only; no optimizer or fitted conditioning in calibration/test'},
                 'repair_policy': ('nearest safe signature; minimum signature-accepted constant mixed strength on grid; '
                                   'raw physical evaluation only'),
             })
             common = dict(seed=args.seed, used_geometries=used, obstacle_fault=obstacle_fault, regime=regime)
+
+            def build_counterfactual(g, *, bend, cubic):
+                return run_counterfactual_reference(g, model, config, safety, bend=bend, cubic=cubic,
+                                                    strong_contrast=strong_contrast)
+
             references = run_independent_cohort(config, safety, sampler, output, 'reference',
-                                                count=max_anchors, budget=args.reference_budget, **common)
+                                                count=max_anchors, budget=args.reference_budget,
+                                                counterfactual_pairs=pairs, strong_contrast=strong_contrast,
+                                                counterfactual_builder=build_counterfactual if pairs else None, **common)
             print('Independent reference quotas filled', flush=True)
             detector = run_prepare_independent_banks(references, config, model, safety, output,
                                                     seed=args.seed, k=ks, k_unsafe=ku, regime=regime,
@@ -313,6 +364,10 @@ def main(argv=None) -> int:
                         help='Mixed: 25%% clear primaries and anchors; clear-only uses a safe-only detector')
     parser.add_argument('--obstacle-fault', action='store_true',
                         help='Controlled POC: central obstacles, 50%% independent SDF omission')
+    parser.add_argument('--counterfactual-pairs', type=int, default=0,
+                        help='Pair every obstacle anchor; must equal --anchors (mixed adds clear controls)')
+    parser.add_argument('--strong-pair-contrast', action='store_true',
+                        help='Require stronger physical separation in both directions; reference-only')
     for name, kind, default in (('anchors', int, 100), ('alpha', float, .05), ('unsafe-alpha', float, .05)):
         axis = parser.add_mutually_exclusive_group()
         axis.add_argument('--'+name, type=kind, default=default)

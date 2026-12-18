@@ -27,6 +27,8 @@ class Generation:
     path: np.ndarray | None
     diagnostics: PathDiagnostics | None
     report: dict
+    embedding_delta: tuple[float, ...] = ()
+    counterfactual_of: str | None = None
 
 
 def scene_identity(base_id: str, circles: np.ndarray) -> str:

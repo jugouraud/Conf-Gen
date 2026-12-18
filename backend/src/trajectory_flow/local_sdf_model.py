@@ -29,9 +29,14 @@ class LocalSDFContext(Context):
     the neural encoder. World pose is deliberately kept outside model inputs.
     """
     sdf: np.ndarray = field(repr=False, compare=False)
+    embedding_delta: tuple[float, ...] = field(default=(), repr=False)
 
     def __post_init__(self) -> None:
         super().__post_init__()
+        delta = np.asarray(self.embedding_delta, dtype=np.float32)
+        if delta.ndim != 1 or not np.isfinite(delta).all():
+            raise ValueError("Expected finite scene embedding offset")
+        object.__setattr__(self, "embedding_delta", tuple(map(float, delta)))
         array = np.asarray(self.sdf, dtype=np.float32)
         if array.ndim != 2 or not array.size or not np.isfinite(array).all():
             raise ValueError("Expected finite local SDF grid")
@@ -112,6 +117,8 @@ class SDFTrajectoryFlowModel(TrajectoryFlowModel):
                 or np.max(np.abs(obs.sdf)) > grid.clip + 1e-6
                 or not np.allclose(obs.features[2:], [grid.x_min, grid.x_max, grid.y_min, grid.y_max], rtol=0, atol=1e-9)):
             raise ValueError("Context grid differs from frozen SDF model geometry")
+        if obs.embedding_delta and len(obs.embedding_delta) != self.architecture.context_width:
+            raise ValueError("Scene embedding offset width differs from frozen model")
         return obs
 
     def scene_embedding(self, contexts: Sequence[Context]) -> torch.Tensor:
@@ -123,12 +130,18 @@ class SDFTrajectoryFlowModel(TrajectoryFlowModel):
         ego = (ego - self.ego_mean) / self.ego_scale
         sdf = self.target_mean.new_tensor(np.stack([c.sdf for c in encoded])).flatten(1)
         pooled = self.sdf_net(sdf / self.architecture.grid.clip)
-        return self.scene_net(torch.cat((ego, pooled), dim=-1))
+        scene = self.scene_net(torch.cat((ego, pooled), dim=-1))
+        if any(c.embedding_delta for c in encoded):
+            offsets = [c.embedding_delta or (0.,)*self.architecture.context_width for c in encoded]
+            scene = scene + scene.new_tensor(offsets)
+        return scene
+
+    def nominal_guidance_embedding(self, count: int) -> torch.Tensor:
+        # The fixed catalogue descriptor is constant, not a behaviour or safety label.
+        guide = self.target_mean.new_tensor([0., 1., 0., 0., 0.]).expand(count, -1)
+        return self.guidance_net(guide)
 
     def _embedded_condition(self, contexts: Sequence[Context], names: Sequence[str]):
         if len(contexts) != len(names) or not len(contexts) or any(name != "nominal" for name in names):
             raise ValueError("Expected a nonempty nominal context batch")
-        scene = self.scene_embedding(contexts)
-        # The fixed catalogue descriptor is constant, not a behaviour or safety label.
-        guide = self.target_mean.new_tensor([0., 1., 0., 0., 0.]).expand(len(contexts), -1)
-        return scene, self.guidance_net(guide)
+        return self.scene_embedding(contexts), self.nominal_guidance_embedding(len(contexts))
